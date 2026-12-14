@@ -1,0 +1,38 @@
+{
+  "name": "farmwise-backend",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "main": "./dist/api/index.js",
+  "scripts": {
+    "predev": "npm run db:start",
+    "dev": "concurrently -n api,worker -c blue,yellow \"npm run dev:api\" \"npm run dev:worker\"",
+    "dev:api": "tsx watch src/api/index.ts",
+    "dev:worker": "tsx watch src/worker/index.ts",
+    "db:start": "powershell -ExecutionPolicy Bypass -File ../ops/start-mongo-rs.ps1",
+    "build": "tsc -p tsconfig.json",
+    "start": "node dist/api/index.js",
+    "start:worker": "node dist/worker/index.js",
+    "preseed": "npm run db:start",
+    "seed": "tsx src/api/seed.ts",
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "test": "tsx --test src/domain/__tests__/domain.test.ts src/api/__tests__/api.test.ts"
+  },
+  "dependencies": {
+    "cookie-parser": "^1.4.7",
+    "cors": "^2.8.5",
+    "express": "^4.21.2",
+    "helmet": "^8.0.0",
+    "mongodb": "^6.13.0",
+    "zod": "^3.24.2"
+  },
+  "devDependencies": {
+    "@types/cookie-parser": "^1.4.8",
+    "@types/cors": "^2.8.17",
+    "@types/express": "^5.0.0",
+    "@types/node": "^22.13.4",
+    "concurrently": "^9.1.2",
+    "tsx": "^4.19.2",
+    "typescript": "^5.7.3"
+  }
+}

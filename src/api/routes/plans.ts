@@ -1,0 +1,141 @@
+import crypto from "node:crypto";
+import { Router } from "express";
+import {
+  CreatePlanSchema,
+  generateFourScenarios,
+  normalizeArea,
+  type CostLine,
+} from "../../domain/index.js";
+import { col } from "../db.js";
+import { requireAuth } from "../middleware/auth.js";
+
+export const plansRouter = Router();
+
+plansRouter.get("/plans", requireAuth, async (req, res, next) => {
+  try {
+    const docs = await col("plans").find({ ownerId: req.user!.id }).sort({ updatedAt: -1 }).toArray();
+    const plans = docs.map((p) => {
+      const scenarios = generateFourScenarios({
+        areaAcres: Number(p.areaAcres),
+        areaHectares: Number(p.areaHectares),
+        expectedSaleableQuintals: Number(p.expectedSaleableQuintals),
+        expectedPricePerQuintalPaise: Number(p.expectedPricePerQuintalPaise),
+        costLines: p.costLines as CostLine[],
+      });
+      return {
+        id: String(p._id),
+        fieldId: p.fieldId,
+        cropId: p.cropId,
+        name: p.name,
+        areaAcres: p.areaAcres,
+        areaHectares: p.areaHectares,
+        expectedSaleableQuintals: p.expectedSaleableQuintals,
+        expectedPricePerQuintalPaise: p.expectedPricePerQuintalPaise,
+        costLines: p.costLines,
+        version: p.version,
+        needsRefresh: Boolean(p.needsRefresh),
+        lastRentalNotice: p.lastRentalNotice ?? null,
+        scenarios,
+      };
+    });
+    res.json({ plans });
+  } catch (err) {
+    next(err);
+  }
+});
+
+plansRouter.post("/plans", requireAuth, async (req, res, next) => {
+  try {
+    const parsed = CreatePlanSchema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(422).json({ error: { code: "VALIDATION_ERROR", requestId: req.requestId, retryable: false, message: "Invalid plan inputs." } });
+      return;
+    }
+    const field = await col("fields").findOne({ _id: parsed.data.fieldId as any, ownerId: req.user!.id });
+    if (!field) {
+      res.status(404).json({ error: { code: "NOT_FOUND", requestId: req.requestId, retryable: false, message: "Field not found." } });
+      return;
+    }
+
+    const id = `plan_${crypto.randomBytes(6).toString("hex")}`;
+    const { acres, hectares } = normalizeArea(Number(field.areaAcres), "acre");
+    const doc = {
+      _id: id,
+      ownerId: req.user!.id,
+      fieldId: parsed.data.fieldId,
+      cropId: parsed.data.cropId,
+      name: parsed.data.name,
+      areaAcres: acres,
+      areaHectares: hectares,
+      expectedSaleableQuintals: parsed.data.expectedSaleableQuintals,
+      expectedPricePerQuintalPaise: parsed.data.expectedPricePerQuintalPaise,
+      costLines: parsed.data.costLines,
+      version: 1,
+      needsRefresh: false,
+      createdAt: new Date(),
+      updatedAt: new Date(),
+    };
+    await col("plans").insertOne(doc as any);
+
+    const scenarios = generateFourScenarios({
+      areaAcres: acres,
+      areaHectares: hectares,
+      expectedSaleableQuintals: doc.expectedSaleableQuintals,
+      expectedPricePerQuintalPaise: doc.expectedPricePerQuintalPaise,
+      costLines: doc.costLines,
+    });
+
+    res.status(201).json({ plan: { id, ...doc, scenarios } });
+  } catch (err) {
+    next(err);
+  }
+});
+
+plansRouter.post("/plans/:id/scenarios", requireAuth, async (req, res, next) => {
+  try {
+    const existing = await col("plans").findOne({ _id: req.params.id as any, ownerId: req.user!.id });
+    if (!existing) {
+      res.status(404).json({ error: { code: "NOT_FOUND", requestId: req.requestId, retryable: false, message: "Plan not found." } });
+      return;
+    }
+    const expectedSaleableQuintals = Number(req.body.expectedSaleableQuintals ?? existing.expectedSaleableQuintals);
+    const expectedPricePerQuintalPaise = Number(req.body.expectedPricePerQuintalPaise ?? existing.expectedPricePerQuintalPaise);
+    const costLines = (req.body.costLines ?? existing.costLines) as CostLine[];
+
+    // Save immutable snapshot of previous version
+    await col("planVersions").insertOne({
+      planId: String(existing._id),
+      version: existing.version,
+      expectedSaleableQuintals: existing.expectedSaleableQuintals,
+      expectedPricePerQuintalPaise: existing.expectedPricePerQuintalPaise,
+      costLines: existing.costLines,
+      savedAt: new Date(),
+    });
+
+    const updated = await col("plans").findOneAndUpdate(
+      { _id: existing._id, ownerId: req.user!.id },
+      {
+        $set: {
+          expectedSaleableQuintals,
+          expectedPricePerQuintalPaise,
+          costLines,
+          updatedAt: new Date(),
+        },
+        $inc: { version: 1 },
+      },
+      { returnDocument: "after" }
+    );
+
+    const scenarios = generateFourScenarios({
+      areaAcres: Number(updated!.areaAcres),
+      areaHectares: Number(updated!.areaHectares),
+      expectedSaleableQuintals,
+      expectedPricePerQuintalPaise,
+      costLines,
+    });
+
+    res.json({ plan: { id: String(updated!._id), ...updated, scenarios } });
+  } catch (err) {
+    next(err);
+  }
+});

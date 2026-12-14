@@ -1,0 +1,446 @@
+import { connectDb, closeDb } from "./db.js";
+import type { CropRule } from "../domain/index.js";
+import { PILOT_VILLAGES } from "../providers/index.js";
+
+export async function seedDatabase(): Promise<void> {
+  const { db } = await connectDb();
+
+  // Clear demo collections cleanly
+  const collections = [
+    "users",
+    "sessions",
+    "villages",
+    "fields",
+    "soilEvidence",
+    "cropRules",
+    "plans",
+    "planVersions",
+    "assets",
+    "quotes",
+    "bookings",
+    "slots",
+    "disputes",
+    "requests",
+    "jobs",
+    "audit",
+  ];
+  for (const name of collections) {
+    await db.collection(name).deleteMany({});
+  }
+
+  // 1. Seed Demo Users (isolated demo identities)
+  const users = [
+    {
+      _id: "u_meera",
+      name: "Meera Jadhav (Demo Farmer)",
+      contact: "+919000000001",
+      roles: ["farmer"],
+      locale: "en-IN",
+      isDemo: true,
+      createdAt: new Date(),
+    },
+    {
+      _id: "u_suresh",
+      name: "Suresh Patil (Demo Owner)",
+      contact: "+919000000002",
+      roles: ["farmer", "owner"],
+      locale: "mr-IN",
+      isDemo: true,
+      createdAt: new Date(),
+    },
+    {
+      _id: "u_kiran",
+      name: "Kiran Shinde (Demo Competing Renter)",
+      contact: "+919000000003",
+      roles: ["farmer"],
+      locale: "hi-IN",
+      isDemo: true,
+      createdAt: new Date(),
+    },
+    {
+      _id: "u_reviewer",
+      name: "Dr. Kulkarni (Demo Local Reviewer)",
+      contact: "+919000000004",
+      roles: ["reviewer"],
+      locale: "en-IN",
+      isDemo: true,
+      createdAt: new Date(),
+    },
+    {
+      _id: "u_admin",
+      name: "Anjali Deshmukh (Demo Admin)",
+      contact: "+919000000005",
+      roles: ["admin", "reviewer"],
+      locale: "en-IN",
+      isDemo: true,
+      createdAt: new Date(),
+    },
+  ];
+  await db.collection("users").insertMany(users as any[]);
+
+  // 2. Seed LGD Villages
+  await db.collection("villages").insertMany(
+    PILOT_VILLAGES.map((v) => ({
+      _id: v.villageCode,
+      ...v,
+      location: { type: "Point", coordinates: [v.centroid.lon, v.centroid.lat] },
+    })) as any[]
+  );
+
+  // 3. Seed Meera's 2-acre Field & Kiran's Field
+  await db.collection("fields").insertMany([
+    {
+      _id: "f_meera_1",
+      ownerId: "u_meera",
+      name: "South Bund Plot (2 Acres)",
+      villageCode: "548101",
+      districtCode: "MH-AUR",
+      areaAcres: 2,
+      areaHectares: 0.8094,
+      season: "kharif",
+      waterSource: "Borewell + seasonal nala",
+      waterReliability: "uncertain",
+      drainage: "moderate",
+      budgetPaise: 3000000,
+      previousCrop: "Soybean",
+      privatePoint: { type: "Point", coordinates: [75.30, 19.95], accuracyM: 25 },
+      version: 1,
+      createdAt: new Date(),
+      updatedAt: new Date(),
+    },
+    {
+      _id: "f_kiran_1",
+      ownerId: "u_kiran",
+      name: "East Well Plot (3 Acres)",
+      villageCode: "548201",
+      districtCode: "MH-AUR",
+      areaAcres: 3,
+      areaHectares: 1.2141,
+      season: "kharif",
+      waterSource: "Open well",
+      waterReliability: "reliable",
+      drainage: "well_drained",
+      budgetPaise: 4200000,
+      previousCrop: "Cotton",
+      privatePoint: { type: "Point", coordinates: [75.34, 19.88], accuracyM: 35 },
+      version: 1,
+      createdAt: new Date(),
+      updatedAt: new Date(),
+    },
+  ] as any[]);
+
+  // 4. Seed Soil Evidence (distinct map estimate vs field report)
+  await db.collection("soilEvidence").insertMany([
+    {
+      _id: "se_meera_map",
+      fieldId: "f_meera_1",
+      property: "ph_water",
+      value: 7.0,
+      unit: "pH",
+      depthCm: [0, 5],
+      sourceKind: "map_estimate",
+      sourceName: "ISRIC SoilGrids 2.0 (250 m)",
+      observedAt: "2026-12-09",
+      resolutionM: 250,
+      uncertainty: null,
+      confirmedByFarmer: false,
+    },
+  ] as any[]);
+
+  // 5. Seed Reviewed Crop Rules (Rice, Onion, Soybean for Kharif & Rabi)
+  const rules: Array<CropRule & { _id: string; status: string }> = [
+    {
+      _id: "rule_rice_kharif_v1",
+      ruleKey: "aurangabad_rice_kharif",
+      version: "1.0.0",
+      districtCode: "MH-AUR",
+      cropId: "rice",
+      cropName: { en: "Rice (Paddy)", hi: "धान", mr: "भात" },
+      season: "kharif",
+      waterRequirement: "high",
+      allowedWaterReliability: ["reliable"],
+      disallowedWaterReliability: ["rainfed_only"],
+      allowedDrainage: ["moderate", "poor", "well_drained"],
+      disallowedDrainage: [],
+      phRange: { min: 5.5, max: 7.5 },
+      requiresWaterKnown: true,
+      requiresDrainageKnown: true,
+      requiresSoilPh: true,
+      sourceAttribution: "ICAR / VNMKV Kharif Advisory (Demo Rule)",
+      reviewedBy: "Dr. Kulkarni",
+      validUntil: "2027-03-31",
+      status: "approved",
+      careGuidance: {
+        fertilizerNote: "Match basal NPK application to your Soil Health Card report; avoid blanket urea doses.",
+        pestReferral: "For stem borer or leaf folder symptoms, consult NPSS or Krishi Vigyan Kendra Chhatrapati Sambhajinagar.",
+      },
+    },
+    {
+      _id: "rule_onion_kharif_v1",
+      ruleKey: "aurangabad_onion_kharif",
+      version: "1.0.0",
+      districtCode: "MH-AUR",
+      cropId: "onion",
+      cropName: { en: "Onion (Kharif Red)", hi: "प्याज (खरीफ)", mr: "कांदा (खरीप)" },
+      season: "kharif",
+      waterRequirement: "medium",
+      allowedWaterReliability: ["reliable", "moderate"],
+      disallowedWaterReliability: ["rainfed_only"],
+      allowedDrainage: ["well_drained"],
+      disallowedDrainage: ["poor", "waterlogging_prone"],
+      phRange: { min: 6.0, max: 7.5 },
+      requiresWaterKnown: true,
+      requiresDrainageKnown: true,
+      requiresSoilPh: true,
+      sourceAttribution: "DOGR Rajgurunagar / District Kharif Guide (Demo Rule)",
+      reviewedBy: "Dr. Kulkarni",
+      validUntil: "2027-03-31",
+      status: "approved",
+      careGuidance: {
+        fertilizerNote: "Split nitrogen applications and ensure sulphur availability based on soil test.",
+        pestReferral: "For purple blotch or thrips, use NPSS advisory or visit your nearest taluka agri officer.",
+      },
+    },
+    {
+      _id: "rule_soybean_kharif_v1",
+      ruleKey: "aurangabad_soybean_kharif",
+      version: "1.0.0",
+      districtCode: "MH-AUR",
+      cropId: "soybean",
+      cropName: { en: "Soybean (JS-335)", hi: "सोयाबीन", mr: "सोयाबीन" },
+      season: "kharif",
+      waterRequirement: "low",
+      allowedWaterReliability: ["reliable", "moderate", "uncertain", "rainfed_only"],
+      disallowedWaterReliability: [],
+      allowedDrainage: ["well_drained", "moderate"],
+      disallowedDrainage: ["waterlogging_prone"],
+      phRange: { min: 6.0, max: 7.8 },
+      requiresWaterKnown: true,
+      requiresDrainageKnown: true,
+      requiresSoilPh: true,
+      sourceAttribution: "ICAR-IISR / Marathwada Kharif Package (Demo Rule)",
+      reviewedBy: "Dr. Kulkarni",
+      validUntil: "2027-03-31",
+      status: "approved",
+      careGuidance: {
+        fertilizerNote: "Treat seed with Rhizobium + PSB culture; apply phosphorus per Soil Health Card.",
+        pestReferral: "Monitor for girdle beetle and pod borer; follow NPSS threshold guidance.",
+      },
+    },
+  ];
+  await db.collection("cropRules").insertMany(rules as any[]);
+
+  // 6. Seed Meera's Saved Budget Plan (₹29,700 other + ₹500 pipe estimate = ₹30,200)
+  await db.collection("plans").insertMany([
+    {
+      _id: "plan_meera_rice",
+      ownerId: "u_meera",
+      fieldId: "f_meera_1",
+      cropId: "rice",
+      name: "Meera Kharif Rice Plan (2 Acres)",
+      areaAcres: 2,
+      areaHectares: 0.8094,
+      expectedSaleableQuintals: 20,
+      expectedPricePerQuintalPaise: 200000,
+      costLines: [
+        { id: "seed", category: "seed", label: "Paddy seed & nursery", amountPaise: 420000, active: true },
+        { id: "labour", category: "labour", label: "Transplanting & weeding labour", amountPaise: 1450000, active: true },
+        { id: "inputs", category: "inputs", label: "Fertiliser & micronutrients", amountPaise: 680000, active: true },
+        { id: "transport", category: "transport", label: "Mandi transport & bags", amountPaise: 420000, active: true },
+        { id: "pipe_est", category: "equipment_estimate", label: "Irrigation pipe hire (estimated)", amountPaise: 50000, active: true },
+      ],
+      version: 1,
+      needsRefresh: false,
+      createdAt: new Date(),
+      updatedAt: new Date(),
+    },
+    {
+      _id: "plan_kiran_rice",
+      ownerId: "u_kiran",
+      fieldId: "f_kiran_1",
+      cropId: "rice",
+      name: "Kiran Kharif Plan (3 Acres)",
+      areaAcres: 3,
+      areaHectares: 1.2141,
+      expectedSaleableQuintals: 28,
+      expectedPricePerQuintalPaise: 200000,
+      costLines: [
+        { id: "seed", category: "seed", label: "Paddy seed", amountPaise: 600000, active: true },
+        { id: "pipe_est", category: "equipment_estimate", label: "Irrigation pipe hire (estimated)", amountPaise: 50000, active: true },
+      ],
+      version: 1,
+      needsRefresh: false,
+      createdAt: new Date(),
+      updatedAt: new Date(),
+    },
+  ] as any[]);
+
+  // 7. Seed Equipment Assets & Local Benchmark Quotes
+  const nowIso = new Date().toISOString();
+  await db.collection("assets").insertMany([
+    {
+      _id: "asset_pipes_100m",
+      ownerId: "u_suresh",
+      ownerName: "Suresh Patil",
+      title: "100m HDPE Irrigation Pipe Set (63 mm)",
+      category: "pipes",
+      specs: {
+        lengthMetres: 100,
+        diameterMm: 63,
+        pressureRating: "4 kg/cm2",
+        condition: "Good — tested couplers",
+      },
+      villageCode: "548101",
+      villageName: "Phulambri, Chhatrapati Sambhajinagar",
+      publicLocation: { type: "Point", coordinates: [75.30, 19.95] },
+      photoUrl: "/images/equip-pipes.svg",
+      charges: {
+        baseRatePaise: 25000, // ₹250/day
+        chargeableUnits: 1,
+        unitLabel: "day",
+        deliveryPaise: 5000, // ₹50
+        returnPaise: 0,
+        fuelPaise: 0,
+        operatorPaise: 0,
+        mandatoryFeesPaise: 0,
+        applicableTaxesPaise: 0,
+        refundableDepositPaise: 50000, // ₹500 refundable deposit
+        allCostsKnown: true,
+      },
+      comparableQuotes: [
+        { id: "q_p_1", supplierName: "Phulambri Agro Hardware", isOwnerSelfQuote: false, totalPaise: 45000, observedAt: nowIso, verifiedByReviewer: true },
+        { id: "q_p_2", supplierName: "Krishi Kendra Wadod", isOwnerSelfQuote: false, totalPaise: 50000, observedAt: nowIso, verifiedByReviewer: true },
+        { id: "q_p_3", supplierName: "Shree Ganesh Pipes", isOwnerSelfQuote: false, totalPaise: 55000, observedAt: nowIso, verifiedByReviewer: true },
+      ],
+      moderationState: "published",
+      termsVersion: 1,
+      version: 1,
+      createdAt: new Date(),
+    },
+    {
+      _id: "asset_pump_5hp",
+      ownerId: "u_suresh",
+      ownerName: "Suresh Patil",
+      title: "5 HP Portable Diesel Water Pump",
+      category: "pump",
+      specs: {
+        horsepower: 5,
+        suctionMm: 80,
+        condition: "Serviced Nov 2026",
+      },
+      villageCode: "548102",
+      villageName: "Wadod Bazar, Chhatrapati Sambhajinagar",
+      publicLocation: { type: "Point", coordinates: [75.42, 20.08] },
+      photoUrl: "/images/equip_pump.jpg",
+      charges: {
+        baseRatePaise: 45000, // ₹450/day
+        chargeableUnits: 1,
+        unitLabel: "day",
+        deliveryPaise: 10000, // ₹100
+        returnPaise: 0,
+        fuelPaise: 0,
+        operatorPaise: 0,
+        mandatoryFeesPaise: 0,
+        applicableTaxesPaise: 0,
+        refundableDepositPaise: 100000,
+        allCostsKnown: true,
+      },
+      comparableQuotes: [
+        { id: "q_m_1", supplierName: "Wadod Machinery Hire", isOwnerSelfQuote: false, totalPaise: 70000, observedAt: nowIso, verifiedByReviewer: true },
+        { id: "q_m_2", supplierName: "Patil Borewell Services", isOwnerSelfQuote: false, totalPaise: 75000, observedAt: nowIso, verifiedByReviewer: true },
+        { id: "q_m_3", supplierName: "Aurangabad Pump Depot", isOwnerSelfQuote: false, totalPaise: 85000, observedAt: nowIso, verifiedByReviewer: true },
+      ],
+      moderationState: "published",
+      termsVersion: 1,
+      version: 1,
+      createdAt: new Date(),
+    },
+    {
+      _id: "asset_tractor_rotavator",
+      ownerId: "u_suresh",
+      ownerName: "Suresh Patil",
+      title: "35 HP Tractor + 5ft Rotavator",
+      category: "tractor",
+      specs: {
+        horsepower: 35,
+        implement: "5 ft Rotavator",
+        condition: "Good — operator included",
+      },
+      villageCode: "548401",
+      villageName: "Lasur Station, Chhatrapati Sambhajinagar",
+      publicLocation: { type: "Point", coordinates: [74.98, 19.93] },
+      photoUrl: "/images/equip-tractor.svg",
+      charges: {
+        baseRatePaise: 110000,
+        chargeableUnits: 1,
+        unitLabel: "day",
+        deliveryPaise: 15000,
+        returnPaise: 0,
+        fuelPaise: 25000,
+        operatorPaise: 30000,
+        mandatoryFeesPaise: 0,
+        applicableTaxesPaise: 0,
+        refundableDepositPaise: 0,
+        allCostsKnown: true,
+      },
+      comparableQuotes: [
+        { id: "q_t_1", supplierName: "Lasur Custom Hiring", isOwnerSelfQuote: false, totalPaise: 210000, observedAt: nowIso, verifiedByReviewer: true },
+        { id: "q_t_2", supplierName: "Gangapur Agro Rentals", isOwnerSelfQuote: false, totalPaise: 220000, observedAt: nowIso, verifiedByReviewer: true },
+        { id: "q_t_3", supplierName: "Marathwada Tractor Co.", isOwnerSelfQuote: false, totalPaise: 240000, observedAt: nowIso, verifiedByReviewer: true },
+      ],
+      moderationState: "published",
+      termsVersion: 1,
+      version: 1,
+      createdAt: new Date(),
+    },
+    {
+      _id: "asset_pipes_held",
+      ownerId: "u_suresh",
+      ownerName: "Suresh Patil",
+      title: "100m Pipe Set (High Delivery Fee — Held)",
+      category: "pipes",
+      specs: {
+        lengthMetres: 100,
+        diameterMm: 63,
+        condition: "Good",
+      },
+      villageCode: "548101",
+      villageName: "Phulambri, Chhatrapati Sambhajinagar",
+      publicLocation: { type: "Point", coordinates: [75.30, 19.95] },
+      photoUrl: "/images/equip-pipes.svg",
+      charges: {
+        baseRatePaise: 25000,
+        chargeableUnits: 1,
+        unitLabel: "day",
+        deliveryPaise: 30000, // ₹250 + ₹300 = ₹550 > ₹500 median -> HELD!
+        returnPaise: 0,
+        fuelPaise: 0,
+        operatorPaise: 0,
+        mandatoryFeesPaise: 0,
+        applicableTaxesPaise: 0,
+        refundableDepositPaise: 50000,
+        allCostsKnown: true,
+      },
+      comparableQuotes: [
+        { id: "q_h_1", supplierName: "Phulambri Agro Hardware", isOwnerSelfQuote: false, totalPaise: 45000, observedAt: nowIso, verifiedByReviewer: true },
+        { id: "q_h_2", supplierName: "Krishi Kendra Wadod", isOwnerSelfQuote: false, totalPaise: 50000, observedAt: nowIso, verifiedByReviewer: true },
+        { id: "q_h_3", supplierName: "Shree Ganesh Pipes", isOwnerSelfQuote: false, totalPaise: 55000, observedAt: nowIso, verifiedByReviewer: true },
+      ],
+      moderationState: "held",
+      termsVersion: 1,
+      version: 1,
+      createdAt: new Date(),
+    },
+  ] as any[]);
+
+  console.log("FarmWise demo database seeded successfully.");
+}
+
+if (import.meta.url === `file://${process.argv[1]}` || process.argv[1]?.endsWith("seed.ts")) {
+  seedDatabase()
+    .then(() => closeDb())
+    .catch((err) => {
+      console.error("Seed error:", err);
+      process.exit(1);
+    });
+}

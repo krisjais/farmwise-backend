@@ -1,0 +1,113 @@
+import crypto from "node:crypto";
+import type { Request, Response, NextFunction } from "express";
+import { col } from "../db.js";
+import type { UserRole, LocaleCode } from "../../domain/index.js";
+
+export interface SessionUser {
+  id: string;
+  name: string;
+  contact: string;
+  roles: UserRole[];
+  locale: LocaleCode;
+  isDemo: boolean;
+}
+
+declare global {
+  namespace Express {
+    interface Request {
+      requestId: string;
+      user?: SessionUser;
+    }
+  }
+}
+
+export function hashToken(token: string): string {
+  return crypto.createHash("sha256").update(token).digest("hex");
+}
+
+export function requestIdMiddleware(req: Request, res: Response, next: NextFunction): void {
+  const id = (req.headers["x-request-id"] as string) || `fw_${crypto.randomBytes(6).toString("hex")}`;
+  req.requestId = id;
+  res.setHeader("X-Request-Id", id);
+  next();
+}
+
+export async function attachSessionMiddleware(req: Request, _res: Response, next: NextFunction): Promise<void> {
+  try {
+    const token = req.cookies?.fw_session as string | undefined;
+    if (!token) {
+      next();
+      return;
+    }
+    const tokenHash = hashToken(token);
+    const session = await col("sessions").findOne({
+      tokenHash,
+      revokedAt: { $exists: false },
+      expiresAt: { $gt: new Date() },
+    });
+    if (!session) {
+      next();
+      return;
+    }
+    const user = await col("users").findOne({ _id: session.userId });
+    if (!user) {
+      next();
+      return;
+    }
+    req.user = {
+      id: String(user._id),
+      name: String(user.name),
+      contact: String(user.contact),
+      roles: (user.roles as UserRole[]) ?? ["farmer"],
+      locale: (user.locale as LocaleCode) ?? "en-IN",
+      isDemo: Boolean(user.isDemo),
+    };
+    next();
+  } catch (err) {
+    next(err);
+  }
+}
+
+export function requireAuth(req: Request, res: Response, next: NextFunction): void {
+  if (!req.user) {
+    res.status(401).json({
+      error: {
+        code: "UNAUTHORIZED",
+        requestId: req.requestId,
+        retryable: false,
+        message: "Sign in to save private plans, add soil tests, or request rentals.",
+      },
+    });
+    return;
+  }
+  next();
+}
+
+export function requireRole(...allowed: UserRole[]) {
+  return (req: Request, res: Response, next: NextFunction): void => {
+    if (!req.user) {
+      res.status(401).json({
+        error: {
+          code: "UNAUTHORIZED",
+          requestId: req.requestId,
+          retryable: false,
+          message: "Authentication required.",
+        },
+      });
+      return;
+    }
+    const hasRole = req.user.roles.some((r) => allowed.includes(r));
+    if (!hasRole) {
+      res.status(403).json({
+        error: {
+          code: "FORBIDDEN",
+          requestId: req.requestId,
+          retryable: false,
+          message: "You do not have permission for this action.",
+        },
+      });
+      return;
+    }
+    next();
+  };
+}
