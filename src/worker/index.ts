@@ -1,32 +1,54 @@
+import { setTimeout as wait } from "node:timers/promises";
 import { MongoClient } from "mongodb";
-
-const uri = process.env.MONGODB_DEMO_URI ?? process.env.MONGODB_URI ?? "mongodb://127.0.0.1:27018/farmwise_demo?replicaSet=rs0";
+import { getMongoUri } from "../api/db.js";
+import {
+  WORKER_HEARTBEAT_COLLECTION,
+  WORKER_HEARTBEAT_ID,
+  WORKER_POLL_INTERVAL_MS,
+  type WorkerHeartbeat,
+} from "./heartbeat.js";
 
 async function runWorker() {
-  const client = new MongoClient(uri);
+  const client = new MongoClient(getMongoUri(), { serverSelectionTimeoutMS: 5000 });
   await client.connect();
   const db = client.db();
+  const jobs = db.collection("jobs");
+  const heartbeats = db.collection<WorkerHeartbeat>(WORKER_HEARTBEAT_COLLECTION);
   console.log("FarmWise worker connected to MongoDB jobs queue.");
 
-  setInterval(async () => {
+  while (true) {
+    let lastPollFailed = false;
     try {
-      const job = await db.collection("jobs").findOneAndUpdate(
+      const job = await jobs.findOneAndUpdate(
         { status: "queued", nextRunAt: { $lte: new Date() } },
         { $set: { status: "processing", leasedAt: new Date() }, $inc: { attempts: 1 } },
         { returnDocument: "after" }
       );
-      if (!job) return;
-
-      // Process outbox notification or account erasure safely
-      console.log(`[worker] Processed job ${job._id} (${job.type})`);
-      await db.collection("jobs").updateOne(
-        { _id: job._id },
-        { $set: { status: "completed", completedAt: new Date() } }
-      );
+      if (job) {
+        // Process outbox notification or account erasure safely
+        console.log(`[worker] Processed job ${job._id} (${job.type})`);
+        await jobs.updateOne(
+          { _id: job._id },
+          { $set: { status: "completed", completedAt: new Date() } }
+        );
+      }
     } catch (err) {
+      lastPollFailed = true;
       console.error("[worker] Job loop error:", err instanceof Error ? err.message : err);
     }
-  }, 4000);
+
+    try {
+      await heartbeats.updateOne(
+        { _id: WORKER_HEARTBEAT_ID },
+        { $set: { lastPollFailed }, $currentDate: { lastHeartbeatAt: true } },
+        { upsert: true },
+      );
+    } catch (err) {
+      console.error("[worker] Heartbeat error:", err instanceof Error ? err.message : err);
+    }
+
+    await wait(WORKER_POLL_INTERVAL_MS);
+  }
 }
 
 runWorker().catch((err) => {

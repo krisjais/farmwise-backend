@@ -4,15 +4,28 @@ import helmet from "helmet";
 import cookieParser from "cookie-parser";
 import { connectDb, getDb } from "./db.js";
 import { attachSessionMiddleware, requestIdMiddleware } from "./middleware/auth.js";
+import { createAdminRouter } from "./routes/admin.js";
 import { authRouter } from "./routes/auth.js";
 import { farmRouter } from "./routes/farm.js";
 import { plansRouter } from "./routes/plans.js";
 import { rentalsRouter } from "./routes/rentals.js";
 import { reviewRouter } from "./routes/review.js";
 
+const ERROR_WINDOW_SECONDS = 300;
+
 export function createApp() {
   const app = express();
   const allowedOrigin = process.env.NEXT_PUBLIC_APP_ORIGIN ?? "http://localhost:3000";
+  const errorBuckets = new Map<number, { second: number; count: number }>();
+
+  function readApiStatus() {
+    const cutoff = Math.floor(process.uptime()) - ERROR_WINDOW_SECONDS;
+    let recentErrors = 0;
+    for (const { second, count } of errorBuckets.values()) {
+      if (second > cutoff) recentErrors += count;
+    }
+    return { recentErrors, errorWindowSeconds: ERROR_WINDOW_SECONDS };
+  }
 
   app.use(helmet({ crossOriginResourcePolicy: { policy: "cross-origin" } }));
   app.use(
@@ -21,10 +34,21 @@ export function createApp() {
       credentials: true,
     })
   );
+  app.use("/api/v1", (_req, res, next) => {
+    res.once("finish", () => {
+      if (res.statusCode >= 500 && res.statusCode < 600) {
+        const second = Math.floor(process.uptime());
+        const index = second % ERROR_WINDOW_SECONDS;
+        const bucket = errorBuckets.get(index);
+        if (bucket?.second === second) bucket.count++;
+        else errorBuckets.set(index, { second, count: 1 });
+      }
+    });
+    next();
+  });
   app.use(express.json({ limit: "1mb" }));
   app.use(cookieParser());
   app.use(requestIdMiddleware);
-  app.use(attachSessionMiddleware);
 
   // Health checks
   app.get("/api/v1/health/live", (_req, res) => {
@@ -42,6 +66,8 @@ export function createApp() {
     }
   });
 
+  app.use(attachSessionMiddleware);
+  app.use("/api/v1", createAdminRouter(readApiStatus));
   app.use("/api/v1", authRouter);
   app.use("/api/v1", farmRouter);
   app.use("/api/v1", plansRouter);
