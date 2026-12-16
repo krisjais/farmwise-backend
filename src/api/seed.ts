@@ -1,4 +1,5 @@
 import { connectDb, closeDb } from "./db.js";
+import { hashPassword } from "./middleware/auth.js";
 import type { CropRule } from "../domain/index.js";
 import { PILOT_VILLAGES } from "../providers/index.js";
 
@@ -28,12 +29,16 @@ export async function seedDatabase(): Promise<void> {
     await db.collection(name).deleteMany({});
   }
 
-  // 1. Seed Demo Users (isolated demo identities)
+  // 1. Seed Demo Users (isolated demo identities with password login support)
+  const demoPasswordHash = hashPassword("FarmWise@123");
+  const adminPasswordHash = hashPassword("Admin@123");
   const users = [
     {
       _id: "u_meera",
       name: "Meera Jadhav (Demo Farmer)",
       contact: "+919000000001",
+      email: "meera@farmwise.in",
+      passwordHash: demoPasswordHash,
       roles: ["farmer"],
       locale: "en-IN",
       isDemo: true,
@@ -43,6 +48,8 @@ export async function seedDatabase(): Promise<void> {
       _id: "u_suresh",
       name: "Suresh Patil (Demo Owner)",
       contact: "+919000000002",
+      email: "suresh@farmwise.in",
+      passwordHash: demoPasswordHash,
       roles: ["farmer", "owner"],
       locale: "mr-IN",
       isDemo: true,
@@ -52,6 +59,8 @@ export async function seedDatabase(): Promise<void> {
       _id: "u_kiran",
       name: "Kiran Shinde (Demo Competing Renter)",
       contact: "+919000000003",
+      email: "kiran@farmwise.in",
+      passwordHash: demoPasswordHash,
       roles: ["farmer"],
       locale: "hi-IN",
       isDemo: true,
@@ -61,6 +70,8 @@ export async function seedDatabase(): Promise<void> {
       _id: "u_reviewer",
       name: "Dr. Kulkarni (Demo Local Reviewer)",
       contact: "+919000000004",
+      email: "reviewer@farmwise.in",
+      passwordHash: demoPasswordHash,
       roles: ["reviewer"],
       locale: "en-IN",
       isDemo: true,
@@ -70,6 +81,8 @@ export async function seedDatabase(): Promise<void> {
       _id: "u_admin",
       name: "Anjali Deshmukh (Demo Admin)",
       contact: "+919000000005",
+      email: "admin@farmwise.in",
+      passwordHash: adminPasswordHash,
       roles: ["admin", "reviewer"],
       locale: "en-IN",
       isDemo: true,

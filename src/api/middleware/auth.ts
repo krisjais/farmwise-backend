@@ -25,6 +25,33 @@ export function hashToken(token: string): string {
   return crypto.createHash("sha256").update(token).digest("hex");
 }
 
+export function hashPassword(password: string): string {
+  const salt = crypto.randomBytes(16).toString("hex");
+  const derived = crypto.scryptSync(password, salt, 64).toString("hex");
+  return `${salt}:${derived}`;
+}
+
+export function verifyPassword(password: string, storedHash: string): boolean {
+  const [salt, keyHex] = storedHash.split(":");
+  if (!salt || !keyHex) return false;
+  const keyBuf = Buffer.from(keyHex, "hex");
+  const derived = crypto.scryptSync(password, salt, 64);
+  if (keyBuf.length !== derived.length) return false;
+  return crypto.timingSafeEqual(keyBuf, derived);
+}
+
+export function normalizeContact(raw: string): string {
+  const trimmed = raw.trim();
+  if (trimmed.includes("@")) {
+    return trimmed.toLowerCase();
+  }
+  const digits = trimmed.replace(/[\s\-()]/g, "");
+  if (/^\d{10}$/.test(digits)) {
+    return `+91${digits}`;
+  }
+  return digits;
+}
+
 export function requestIdMiddleware(req: Request, res: Response, next: NextFunction): void {
   const id = (req.headers["x-request-id"] as string) || `fw_${crypto.randomBytes(6).toString("hex")}`;
   req.requestId = id;

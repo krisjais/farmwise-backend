@@ -106,6 +106,7 @@ export function searchVillages(query?: string, talukaCode?: string): VillageReco
       (v) =>
         v.nameEn.toLowerCase().includes(q) ||
         v.talukaNameEn.toLowerCase().includes(q) ||
+        v.districtNameEn.toLowerCase().includes(q) ||
         v.nameHi.includes(q) ||
         v.nameMr.includes(q) ||
         v.villageCode.includes(q)

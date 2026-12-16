@@ -45,6 +45,8 @@ export const CreateFieldSchema = z.object({
   drainage: z.enum(["well_drained", "moderate", "poor", "waterlogging_prone", "unknown"]),
   budgetPaise: z.number().int().min(0).optional(),
   previousCrop: z.string().trim().max(60).optional(),
+  plannedCrop: z.string().trim().max(60).optional(),
+  savePin: z.boolean().optional(),
   point: z
     .object({
       lat: z.number().min(-90).max(90),
@@ -52,6 +54,39 @@ export const CreateFieldSchema = z.object({
       accuracyM: z.number().min(0).optional(),
     })
     .optional(),
+});
+
+export const UpdateFieldSchema = z.object({
+  version: z.number().int().positive().optional(),
+  name: z.string().trim().min(1).max(80).optional(),
+  villageCode: z.string().trim().min(1).max(32).optional(),
+  area: z.number().positive().optional(),
+  areaUnit: z.enum(["acre", "ha"]).optional(),
+  season: z.enum(["kharif", "rabi", "summer"]).optional(),
+  waterSource: z.string().trim().min(1).max(60).optional(),
+  waterReliability: z.enum(["reliable", "moderate", "uncertain", "rainfed_only", "unknown"]).optional(),
+  drainage: z.enum(["well_drained", "moderate", "poor", "waterlogging_prone", "unknown"]).optional(),
+  previousCrop: z.string().trim().max(60).nullable().optional(),
+  plannedCrop: z.string().trim().max(60).nullable().optional(),
+  savePin: z.boolean().optional(),
+  forgetLocation: z.boolean().optional(),
+  point: z
+    .object({
+      lat: z.number().min(-90).max(90),
+      lon: z.number().min(-180).max(180),
+      accuracyM: z.number().min(0).optional(),
+    })
+    .nullable()
+    .optional(),
+});
+
+export const AskAssistantSchema = z.object({
+  message: z.string().trim().min(1, "Enter a question for FarmWise AI.").max(500, "Keep questions under 500 characters."),
+  language: LocaleSchema.optional(),
+  fieldId: z.string().trim().min(1).max(64),
+  conversationId: z.string().trim().min(1).max(80).optional(),
+  dashboardVersion: z.string().trim().max(120).optional(),
+  mode: z.enum(["auto", "local_summary"]).default("auto"),
 });
 
 export const CreateSoilTestSchema = z.object({

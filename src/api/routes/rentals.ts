@@ -14,7 +14,7 @@ import {
 } from "../../domain/index.js";
 import { getVillageByCode } from "../../providers/index.js";
 import { col, getClient } from "../db.js";
-import { requireAuth } from "../middleware/auth.js";
+import { requireAuth, requireRole } from "../middleware/auth.js";
 
 export const rentalsRouter = Router();
 
@@ -65,7 +65,7 @@ rentalsRouter.get("/assets", async (req, res, next) => {
 });
 
 // Owner creates or updates listing (auto-checks eligibility)
-rentalsRouter.post("/assets", requireAuth, async (req, res, next) => {
+rentalsRouter.post("/assets", requireRole("owner"), async (req, res, next) => {
   try {
     const body = req.body;
     const village = getVillageByCode(String(body.villageCode ?? "548101")) ?? getVillageByCode("548101")!;
@@ -82,15 +82,15 @@ rentalsRouter.post("/assets", requireAuth, async (req, res, next) => {
       allCostsKnown: Boolean(body.allCostsKnown ?? true),
     };
 
-    // Attach local verified quotes for the category if available, or empty -> held for reviewer
+    // Verified demo benchmarks are server-owned. Other listings start without verified evidence.
     const nowIso = new Date().toISOString();
-    const defaultQuotes: BenchmarkQuote[] = Array.isArray(body.comparableQuotes)
-      ? body.comparableQuotes
-      : [
+    const defaultQuotes: BenchmarkQuote[] = (process.env.APP_MODE ?? "demo") === "demo" && req.user!.isDemo
+      ? [
           { id: "q1", supplierName: "Local Supplier 1", isOwnerSelfQuote: false, totalPaise: 45000, observedAt: nowIso, verifiedByReviewer: true },
           { id: "q2", supplierName: "Local Supplier 2", isOwnerSelfQuote: false, totalPaise: 50000, observedAt: nowIso, verifiedByReviewer: true },
           { id: "q3", supplierName: "Local Supplier 3", isOwnerSelfQuote: false, totalPaise: 55000, observedAt: nowIso, verifiedByReviewer: true },
-        ];
+        ]
+      : [];
 
     const eligibility = evaluateRentalEligibility(charges, defaultQuotes);
     const id = `asset_${crypto.randomBytes(5).toString("hex")}`;
@@ -253,6 +253,14 @@ rentalsRouter.post("/bookings", requireAuth, async (req, res, next) => {
       return;
     }
 
+    if (parsed.data.planId) {
+      const plan = await col("plans").findOne({ _id: parsed.data.planId as any, ownerId: req.user!.id }, { projection: { _id: 1 } });
+      if (!plan) {
+        res.status(404).json({ error: { code: "NOT_FOUND", requestId: req.requestId, retryable: false, message: "Season plan not found." } });
+        return;
+      }
+    }
+
     const bookingId = `bk_${crypto.randomBytes(6).toString("hex")}`;
     const now = new Date();
     const bookingDoc = {
@@ -372,7 +380,7 @@ rentalsRouter.post("/bookings/:id/actions", requireAuth, async (req, res, next) 
 
           // 3. Update linked farmer budget plan once
           if (booking.planId) {
-            const plan = await col("plans").findOne({ _id: booking.planId }, { session });
+            const plan = await col("plans").findOne({ _id: booking.planId, ownerId: booking.renterId }, { session });
             if (plan) {
               const totalPaise = Number(booking.eligibility?.totalPaise ?? 0);
               const { updatedLines, savedPaise } = applyConfirmedRentalToCostLines(plan.costLines as CostLine[], {
@@ -462,7 +470,7 @@ rentalsRouter.post("/bookings/:id/actions", requireAuth, async (req, res, next) 
     if (action === "cancel" && (isOwner || isRenter) && (booking.state === "REQUESTED" || booking.state === "CONFIRMED")) {
       await col("slots").deleteMany({ bookingId: String(booking._id) });
       if (booking.planId && booking.state === "CONFIRMED") {
-        const plan = await col("plans").findOne({ _id: booking.planId });
+        const plan = await col("plans").findOne({ _id: booking.planId, ownerId: booking.renterId });
         if (plan) {
           const reverted = revertCancelledRentalInCostLines(plan.costLines as CostLine[], String(booking._id));
           await col("plans").updateOne(

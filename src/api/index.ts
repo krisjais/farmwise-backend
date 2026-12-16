@@ -5,6 +5,7 @@ import cookieParser from "cookie-parser";
 import { connectDb, getDb } from "./db.js";
 import { attachSessionMiddleware, requestIdMiddleware } from "./middleware/auth.js";
 import { createAdminRouter } from "./routes/admin.js";
+import { assistantRouter } from "./routes/assistant.js";
 import { authRouter } from "./routes/auth.js";
 import { farmRouter } from "./routes/farm.js";
 import { plansRouter } from "./routes/plans.js";
@@ -73,6 +74,7 @@ export function createApp() {
   app.use("/api/v1", plansRouter);
   app.use("/api/v1", rentalsRouter);
   app.use("/api/v1", reviewRouter);
+  app.use("/api/v1", assistantRouter);
 
   // Global error handler — never leak stack traces
   app.use((err: unknown, req: express.Request, res: express.Response, _next: express.NextFunction) => {

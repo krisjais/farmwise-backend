@@ -19,6 +19,7 @@
     "test": "tsx --test src/domain/__tests__/domain.test.ts src/api/__tests__/api.test.ts"
   },
   "dependencies": {
+    "@google/genai": "^3.9.0",
     "cookie-parser": "^1.4.7",
     "cors": "^2.8.5",
     "express": "^4.21.2",

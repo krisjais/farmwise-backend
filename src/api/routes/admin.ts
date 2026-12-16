@@ -1,4 +1,6 @@
 import { Router } from "express";
+import { ObjectId } from "mongodb";
+import { z } from "zod";
 import { evaluateRentalEligibility, type BenchmarkQuote, type RentalChargeBreakdown } from "../../domain/index.js";
 import {
   WORKER_HEARTBEAT_COLLECTION,
@@ -6,11 +8,24 @@ import {
   WORKER_HEARTBEAT_TIMEOUT_MS,
   type WorkerHeartbeat,
 } from "../../worker/heartbeat.js";
-import { col } from "../db.js";
+import { col, getClient } from "../db.js";
 import { requireRole } from "../middleware/auth.js";
 
 const STALLED_JOB_AGE_MS = 60_000;
-const AUDIT_ACTIONS = ["demo_login", "asset_published", "asset_held", "rule_approved", "rule_withdrawn"] as const;
+const AUDIT_ACTIONS = ["demo_login", "asset_published", "asset_held", "rule_approved", "rule_withdrawn", "user_roles_updated"] as const;
+const manageableRoles = ["owner", "reviewer"] as const;
+const roleList = z.array(z.enum(manageableRoles)).max(manageableRoles.length)
+  .refine((roles) => new Set(roles).size === roles.length);
+const accessChangeSchema = z.object({
+  expectedRoles: roleList,
+  roles: roleList,
+  reason: z.string().trim().min(3).max(240),
+}).strict();
+
+interface ManagedAccount {
+  _id: string | ObjectId;
+  roles?: string[];
+}
 
 type AuditAction = (typeof AUDIT_ACTIONS)[number];
 
@@ -107,14 +122,12 @@ export function createAdminRouter(readApiStatus: () => { recentErrors: number; e
 
   router.get("/admin/dashboard", requireRole("admin"), async (_req, res, next) => {
     try {
-      const [users, assets, bookings, disputes, rules, fields, plans, auditLogs] = await Promise.all([
+      const [users, assets, bookings, disputes, rules, auditLogs] = await Promise.all([
         col("users").find({}).sort({ createdAt: -1 }).limit(50).toArray(),
         col("assets").find({}).sort({ createdAt: -1 }).limit(50).toArray(),
         col("bookings").find({}).sort({ createdAt: -1 }).limit(50).toArray(),
         col("disputes").find({}).sort({ createdAt: -1 }).limit(30).toArray(),
         col("cropRules").find({}).limit(30).toArray(),
-        col("fields").find({}).limit(50).toArray(),
-        col("plans").find({}).sort({ createdAt: -1 }).limit(50).toArray(),
         col("audit").find({}).sort({ createdAt: -1 }).limit(40).toArray(),
       ]);
 
@@ -182,31 +195,81 @@ export function createAdminRouter(readApiStatus: () => { recentErrors: number; e
           phRange: r.phRange ?? null,
           reviewedBy: String(r.reviewedBy ?? ""),
         })),
-        fields: fields.map((f) => ({
-          id: String(f._id),
-          name: String(f.name ?? ""),
-          villageCode: String(f.villageCode ?? ""),
-          areaAcres: Number(f.areaAcres ?? 0),
-          season: String(f.season ?? "kharif"),
-          waterReliability: String(f.waterReliability ?? "unknown"),
-        })),
-        plans: plans.map((p) => ({
-          id: String(p._id),
-          name: String(p.name ?? ""),
-          areaAcres: Number(p.areaAcres ?? 0),
-          expectedSaleableQuintals: Number(p.expectedSaleableQuintals ?? 0),
-          expectedPricePerQuintalPaise: Number(p.expectedPricePerQuintalPaise ?? 0),
-          createdAt: p.createdAt instanceof Date ? p.createdAt.toISOString() : null,
-        })),
         auditLogs: auditLogs.map((entry) => ({
           id: String(entry._id),
           actorId: String(entry.actorId ?? "system"),
           action: String(entry.action ?? "event"),
           targetId: entry.targetId ? String(entry.targetId) : null,
           reason: entry.reason ? String(entry.reason) : null,
+          previousRoles: Array.isArray(entry.previousRoles) ? entry.previousRoles : undefined,
+          roles: Array.isArray(entry.roles) ? entry.roles : undefined,
           createdAt: entry.createdAt instanceof Date ? entry.createdAt.toISOString() : null,
         })),
       });
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  router.patch("/admin/users/:id/roles", requireRole("admin"), async (req, res, next) => {
+    res.setHeader("Cache-Control", "no-store");
+    const parsed = accessChangeSchema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(422).json({ error: { code: "VALIDATION_ERROR", requestId: req.requestId, retryable: false, message: "Choose owner or reviewer access and enter a reason of 3 to 240 characters." } });
+      return;
+    }
+
+    const actorId = req.user!.id;
+    const targetId = req.params.id;
+    const { expectedRoles, roles, reason } = parsed.data;
+
+    try {
+      const result = await getClient().withSession((session) => session.withTransaction(async () => {
+        const users = col<ManagedAccount>("users");
+        const account = await users.findOne({ _id: targetId }, { session, projection: { roles: 1 } })
+          ?? (ObjectId.isValid(targetId) ? await users.findOne({ _id: new ObjectId(targetId) }, { session, projection: { roles: 1 } }) : null);
+
+        if (!account) return { kind: "missing" } as const;
+        const storedRoles = account.roles ?? ["farmer"];
+        if (storedRoles.includes("admin") || String(account._id) === actorId) return { kind: "protected" } as const;
+
+        const current = manageableRoles.filter((role) => storedRoles.includes(role));
+        if (current.length === roles.length && current.every((role) => roles.includes(role))) {
+          return { kind: "saved", roles: storedRoles } as const;
+        }
+        if (current.length !== expectedRoles.length || current.some((role) => !expectedRoles.includes(role))) {
+          return { kind: "conflict" } as const;
+        }
+
+        const updatedRoles = [...storedRoles.filter((role) => role !== "owner" && role !== "reviewer"), ...roles];
+        await users.updateOne({ _id: account._id }, { $set: { roles: updatedRoles } }, { session });
+        await col("audit").insertOne({
+          actorId,
+          action: "user_roles_updated",
+          targetId: String(account._id),
+          previousRoles: current,
+          roles,
+          reason,
+          requestId: req.requestId,
+          createdAt: new Date(),
+        }, { session });
+        return { kind: "saved", roles: updatedRoles } as const;
+      }));
+
+      switch (result.kind) {
+        case "saved":
+          res.json({ roles: result.roles });
+          break;
+        case "missing":
+          res.status(404).json({ error: { code: "NOT_FOUND", requestId: req.requestId, retryable: false, message: "Account not found." } });
+          break;
+        case "protected":
+          res.status(403).json({ error: { code: "PROTECTED_ACCOUNT", requestId: req.requestId, retryable: false, message: "Administrator accounts are protected." } });
+          break;
+        case "conflict":
+          res.status(409).json({ error: { code: "ACCESS_CONFLICT", requestId: req.requestId, retryable: true, message: "Access changed since you opened the editor. Reopen it to review the latest roles." } });
+          break;
+      }
     } catch (err) {
       next(err);
     }
