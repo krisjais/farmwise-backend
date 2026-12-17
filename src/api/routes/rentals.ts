@@ -1,10 +1,10 @@
 import crypto from "node:crypto";
-import { Router } from "express";
+import { Router, type Request, type Response } from "express";
+import { z } from "zod";
 import {
   BookingActionSchema,
   CreateBookingSchema,
   applyConfirmedRentalToCostLines,
-  enumerateLocalDates,
   evaluateRentalEligibility,
   formatINR,
   revertCancelledRentalInCostLines,
@@ -13,121 +13,54 @@ import {
   type RentalChargeBreakdown,
 } from "../../domain/index.js";
 import { getVillageByCode } from "../../providers/index.js";
+import { indianLocalDate, TransportModeSchema, TransportPolicySchema } from "../../domain/transport.js";
 import { col, getClient } from "../db.js";
 import { requireAuth, requireRole } from "../middleware/auth.js";
+import { discoverRentals, getRentalField, getTransportPolicy, quoteRental, rentalDates } from "../services/rentals.js";
+import { eraseTrackingLocation, saveDestination } from "../services/tracking.js";
 
 export const rentalsRouter = Router();
 
-function haversineKm(lat1: number, lon1: number, lat2: number, lon2: number): number {
-  const toRad = (deg: number) => (deg * Math.PI) / 180;
-  const R = 6371;
-  const dLat = toRad(lat2 - lat1);
-  const dLon = toRad(lon2 - lon1);
-  const a =
-    Math.sin(dLat / 2) * Math.sin(dLat / 2) +
-    Math.cos(toRad(lat1)) * Math.cos(toRad(lat2)) * Math.sin(dLon / 2) * Math.sin(dLon / 2);
-  const c = 2 * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a));
-  return Math.round(R * c * 10) / 10;
+function rentalError(req: Request, res: Response, status: number, code: string, message: string) {
+  res.status(status).json({ error: { code, requestId: req.requestId, retryable: status === 409, message } });
 }
 
-// Public search for eligible rental equipment (accepts optional fieldId for distance calculation)
 rentalsRouter.get("/assets", async (req, res, next) => {
   try {
     const category = typeof req.query.category === "string" ? req.query.category : undefined;
-    const includeHeld = req.query.includeHeld === "true" && Boolean(req.user);
     const fieldId = typeof req.query.fieldId === "string" ? req.query.fieldId.trim() : "";
-    const maxDistanceRaw = typeof req.query.maxDistanceKm === "string" ? Number(req.query.maxDistanceKm) : NaN;
-    const maxDistanceKm = Number.isFinite(maxDistanceRaw) && maxDistanceRaw > 0 ? maxDistanceRaw : null;
-    const sortBy = typeof req.query.sortBy === "string" ? req.query.sortBy : "";
+    const radiusRaw = req.query.radiusKm ?? req.query.maxDistanceKm;
+    const radiusKm = Number(radiusRaw);
+    const maxPayablePaise = Number(req.query.maxPayablePaise);
+    const sortBy = typeof req.query.sortBy === "string" ? req.query.sortBy : undefined;
+    const mode = TransportModeSchema.safeParse(req.query.transportMode);
+    const hasDates = req.query.startDate !== undefined || req.query.endDate !== undefined;
+    const dates = hasDates ? rentalDates(req.query.startDate, req.query.endDate) : undefined;
 
-    let refLat: number | null = null;
-    let refLon: number | null = null;
-    let refFieldName: string | null = null;
+    if ((hasDates && !dates) ||
+      (req.query.transportMode !== undefined && !mode.success) ||
+      (req.query.radiusKm !== undefined && ![10, 15, 25, 50].includes(radiusKm)) ||
+      (req.query.maxPayablePaise !== undefined && (!Number.isSafeInteger(maxPayablePaise) || maxPayablePaise < 0))) {
+      return rentalError(req, res, 422, "VALIDATION_ERROR", "Check the rental dates, radius, transport option, and maximum payable amount.");
+    }
 
+    let field;
     if (fieldId) {
-      if (!req.user) {
-        res.status(401).json({
-          error: { code: "UNAUTHENTICATED", requestId: req.requestId, retryable: false, message: "Sign in to compute distance from your active farm." },
-        });
-        return;
-      }
-      const field = await col("fields").findOne({ _id: fieldId as any, ownerId: req.user.id });
-      if (!field) {
-        res.status(404).json({
-          error: { code: "NOT_FOUND", requestId: req.requestId, retryable: false, message: "Selected farm was not found." },
-        });
-        return;
-      }
-      const village = getVillageByCode(String(field.villageCode));
-      const pinCoords = field.privatePoint?.coordinates as [number, number] | undefined;
-      refLat = pinCoords ? pinCoords[1] : village?.centroid.lat ?? null;
-      refLon = pinCoords ? pinCoords[0] : village?.centroid.lon ?? null;
-      refFieldName = String(field.name ?? village?.nameEn ?? "");
+      if (!req.user) return rentalError(req, res, 401, "UNAUTHENTICATED", "Sign in to use your active farm.");
+      const record = await col("fields").findOne({ _id: fieldId as any, ownerId: req.user.id });
+      if (!record) return rentalError(req, res, 404, "NOT_FOUND", "Selected farm was not found.");
+      field = getRentalField(record);
     }
 
-    const filter: Record<string, unknown> = includeHeld
-      ? { $or: [{ moderationState: "published" }, { ownerId: req.user?.id }] }
-      : { moderationState: "published" };
-
-    if (category && category !== "all") {
-      filter.category = category;
-    }
-
-    const docs = await col("assets").find(filter).toArray();
-    let assets = docs.map((a) => {
-      const charges = a.charges as RentalChargeBreakdown;
-      const quotes = (a.comparableQuotes ?? []) as BenchmarkQuote[];
-      const eligibility = evaluateRentalEligibility(charges, quotes);
-      const assetCoords = a.publicLocation?.coordinates as [number, number] | undefined;
-      const distanceKm =
-        refLat !== null && refLon !== null && assetCoords
-          ? haversineKm(refLat, refLon, assetCoords[1], assetCoords[0])
-          : null;
-      const isDemoListing =
-        Boolean(a.isDemoListing) ||
-        a.ownerId === "u_suresh" ||
-        a.ownerId === "u_kiran" ||
-        String(a._id).startsWith("asset_demo_");
-
-      return {
-        id: String(a._id),
-        ownerId: a.ownerId,
-        ownerName: a.ownerName,
-        title: a.title,
-        category: a.category,
-        specs: a.specs,
-        villageCode: a.villageCode,
-        villageName: a.villageName,
-        photoUrl: a.photoUrl,
-        moderationState: a.moderationState,
-        termsVersion: a.termsVersion,
-        distanceKm,
-        distanceKind: distanceKm !== null ? ("straight_line_km" as const) : null,
-        isDemoListing,
-        charges,
-        eligibility: {
-          ...eligibility,
-          // Keep supplier names private to reviewers!
-        },
-      };
+    const discovery = await discoverRentals({
+      field, category, sortBy, dates: dates ?? undefined,
+      radiusKm: Number.isFinite(radiusKm) && radiusKm > 0 ? radiusKm : undefined,
+      includeHeldFor: req.query.includeHeld === "true" ? req.user?.id : undefined,
+      maxPayablePaise: req.query.maxPayablePaise === undefined ? undefined : maxPayablePaise,
+      transportMode: mode.success ? mode.data : undefined,
     });
-
-    if (maxDistanceKm !== null && refLat !== null) {
-      assets = assets.filter((a) => a.distanceKm !== null && a.distanceKm <= maxDistanceKm);
-    }
-
-    if (sortBy === "distance" || (!sortBy && refLat !== null)) {
-      assets.sort((a, b) => (a.distanceKm ?? Number.MAX_SAFE_INTEGER) - (b.distanceKm ?? Number.MAX_SAFE_INTEGER));
-    } else if (sortBy === "price") {
-      assets.sort((a, b) => a.eligibility.totalPaise - b.eligibility.totalPaise);
-    } else if (sortBy === "savings") {
-      assets.sort((a, b) => b.eligibility.savingPct - a.eligibility.savingPct);
-    }
-
-    res.json({
-      assets,
-      referenceField: fieldId ? { id: fieldId, name: refFieldName, distanceKind: "straight_line_km" } : null,
-    });
+    if (field) res.setHeader("Cache-Control", "private, no-store");
+    res.json(discovery);
   } catch (err) {
     next(err);
   }
@@ -137,6 +70,10 @@ rentalsRouter.get("/assets", async (req, res, next) => {
 rentalsRouter.post("/assets", requireRole("owner"), async (req, res, next) => {
   try {
     const body = req.body;
+    const transportPolicy = TransportPolicySchema.optional().safeParse(body.transportPolicy);
+    if (!transportPolicy.success) {
+      return rentalError(req, res, 422, "VALIDATION_ERROR", "Check the transport modes, fees, and delivery radius.");
+    }
     const village = getVillageByCode(String(body.villageCode ?? "548101")) ?? getVillageByCode("548101")!;
     const charges: RentalChargeBreakdown = {
       baseRatePaise: Number(body.baseRatePaise ?? 0),
@@ -150,6 +87,20 @@ rentalsRouter.post("/assets", requireRole("owner"), async (req, res, next) => {
       refundableDepositPaise: Number(body.refundableDepositPaise ?? 0),
       allCostsKnown: Boolean(body.allCostsKnown ?? true),
     };
+    if (transportPolicy.data) {
+      const policy = transportPolicy.data;
+      const base = policy.modes.map((mode) => ({
+        delivery: mode === "delivery_only" || mode === "delivery_collection" ? policy.deliveryBasePaise : 0,
+        collection: mode === "collection_only" || mode === "delivery_collection" ? policy.collectionBasePaise : 0,
+      })).sort((a, b) => a.delivery + a.collection - b.delivery - b.collection)[0];
+      charges.deliveryPaise = base.delivery;
+      charges.returnPaise = base.collection;
+    }
+    if (Object.entries(charges).some(([key, value]) =>
+      key !== "allCostsKnown" && (!Number.isSafeInteger(value) || Number(value) < 0 || Number(value) > 10_000_000)) ||
+      charges.chargeableUnits < 1 || charges.chargeableUnits > 90) {
+      return rentalError(req, res, 422, "VALIDATION_ERROR", "Enter non-negative equipment charges in paise and valid rental units.");
+    }
 
     // Verified demo benchmarks are server-owned. Other listings start without verified evidence.
     const nowIso = new Date().toISOString();
@@ -176,6 +127,7 @@ rentalsRouter.post("/assets", requireRole("owner"), async (req, res, next) => {
       publicLocation: { type: "Point", coordinates: [village.centroid.lon, village.centroid.lat] },
       photoUrl: body.photoUrl ?? "/images/equip-pipes.svg",
       charges,
+      transportPolicy: transportPolicy.data,
       comparableQuotes: defaultQuotes,
       moderationState: eligibility.eligible ? "published" : "held",
       termsVersion: 1,
@@ -185,6 +137,50 @@ rentalsRouter.post("/assets", requireRole("owner"), async (req, res, next) => {
 
     await col("assets").insertOne(doc as any);
     res.status(201).json({ asset: { id, ...doc, eligibility } });
+  } catch (err) {
+    next(err);
+  }
+});
+
+const UpdateTransportSchema = z.object({
+  expectedTermsVersion: z.number().int().positive(),
+  transportPolicy: TransportPolicySchema,
+});
+
+rentalsRouter.patch("/assets/:id/location", requireRole("owner"), async (req, res, next) => {
+  try {
+    const input = z.object({ villageCode: z.string().min(1).max(30), expectedTermsVersion: z.number().int().positive() }).safeParse(req.body);
+    const village = input.success ? getVillageByCode(input.data.villageCode) : null;
+    if (!input.success || !village) return rentalError(req, res, 422, "EQUIPMENT_LOCATION", "Choose a supported pickup village.");
+    const filter = { _id: req.params.id as any, ownerId: req.user!.id };
+    const updated = await col("assets").findOneAndUpdate(
+      { ...filter, termsVersion: input.data.expectedTermsVersion },
+      { $set: {
+        villageCode: village.villageCode, villageName: `${village.nameEn}, ${village.districtNameEn}`,
+        publicLocation: { type: "Point", coordinates: [village.centroid.lon, village.centroid.lat] },
+      }, $inc: { termsVersion: 1, version: 1 } }, { returnDocument: "after" },
+    );
+    if (updated) return res.json({ id: String(updated._id), termsVersion: updated.termsVersion, villageName: updated.villageName });
+    if (await col("assets").findOne(filter, { projection: { _id: 1 } })) return rentalError(req, res, 409, "TERMS_CHANGED", "Refresh the listing before changing its location.");
+    return rentalError(req, res, 404, "NOT_FOUND", "Equipment not found.");
+  } catch (error) { next(error); }
+});
+
+rentalsRouter.patch("/assets/:id/transport", requireRole("owner"), async (req, res, next) => {
+  try {
+    const parsed = UpdateTransportSchema.safeParse(req.body);
+    if (!parsed.success) return rentalError(req, res, 422, "VALIDATION_ERROR", "Check the transport modes, fees, and delivery radius.");
+    const filter = { _id: req.params.id as any, ownerId: req.user!.id };
+    const updated = await col("assets").findOneAndUpdate(
+      { ...filter, termsVersion: parsed.data.expectedTermsVersion },
+      { $set: { transportPolicy: parsed.data.transportPolicy }, $inc: { termsVersion: 1, version: 1 } },
+      { returnDocument: "after" },
+    );
+    if (updated) return res.json({ id: String(updated._id), termsVersion: updated.termsVersion, transportPolicy: updated.transportPolicy });
+    if (await col("assets").findOne(filter, { projection: { _id: 1 } })) {
+      return rentalError(req, res, 409, "TERMS_CHANGED", "Reload the listing before changing its transport terms.");
+    }
+    return rentalError(req, res, 404, "NOT_FOUND", "Equipment not found.");
   } catch (err) {
     next(err);
   }
@@ -203,15 +199,34 @@ rentalsRouter.post("/assets/:id/quote", requireAuth, async (req, res, next) => {
       return;
     }
 
-    const startDate = String(req.body.startDate ?? "2026-12-12");
-    const endDate = String(req.body.endDate ?? "2026-12-13");
-    const dates = enumerateLocalDates(startDate, endDate);
-    const units = dates.length;
-
-    const baseCharges = asset.charges as RentalChargeBreakdown;
-    const charges: RentalChargeBreakdown = { ...baseCharges, chargeableUnits: units };
-    const quotes = (asset.comparableQuotes ?? []) as BenchmarkQuote[];
-    const eligibility = evaluateRentalEligibility(charges, quotes);
+    const startDate = req.body.startDate ?? indianLocalDate();
+    const endDate = req.body.endDate ?? indianLocalDate(new Date(Date.now() + 86_400_000));
+    const dates = rentalDates(startDate, endDate);
+    const mode = TransportModeSchema.optional().safeParse(req.body.transportMode);
+    if (!dates || !mode.success || (req.body.fieldId !== undefined &&
+      (typeof req.body.fieldId !== "string" || !req.body.fieldId.trim()))) {
+      return rentalError(req, res, 422, "VALIDATION_ERROR", "Choose a valid date range (up to 90 days) and transport option.");
+    }
+    let field;
+    if (req.body.fieldId) {
+      const record = await col("fields").findOne({ _id: req.body.fieldId as any, ownerId: req.user!.id });
+      if (!record) return rentalError(req, res, 404, "NOT_FOUND", "Selected farm was not found.");
+      field = getRentalField(record);
+    }
+    const policy = getTransportPolicy(asset);
+    if (policy && mode.data !== "self_pickup" && !field?.coordinates && !policy.modes.includes("self_pickup")) {
+      return rentalError(req, res, 422, "FARM_PIN_REQUIRED", "Save a pin for your active farmland to price delivery.");
+    }
+    const { offer, distance, route } = await quoteRental(asset, dates.length, field, mode.data);
+    if (!offer) {
+      return rentalError(req, res, 422, "TRANSPORT_UNAVAILABLE",
+        policy && !field?.coordinates && mode.data !== "self_pickup"
+          ? "Save a pin for your active farmland to price delivery."
+          : "That transport option is unavailable within the equipment owner's delivery radius.");
+    }
+    const { charges, eligibility, transport } = offer;
+    const roadDistance = transport.mode === "self_pickup" || transport.mode === "collection_only"
+      ? route?.collection?.distanceKm : route?.delivery?.distanceKm;
 
     if (!eligibility.eligible || asset.moderationState !== "published") {
       res.status(422).json({
@@ -219,7 +234,7 @@ rentalsRouter.post("/assets/:id/quote", requireAuth, async (req, res, next) => {
           code: "ASSET_NOT_ELIGIBLE",
           requestId: req.requestId,
           retryable: false,
-          message: eligibility.explanation,
+          message: asset.moderationState !== "published" ? "This equipment is currently held for review." : eligibility.explanation,
         },
       });
       return;
@@ -253,6 +268,10 @@ rentalsRouter.post("/assets/:id/quote", requireAuth, async (req, res, next) => {
       localDates: dates,
       charges,
       eligibility,
+      fieldId: field?.id ?? null,
+      transport,
+      distanceKm: distance === null ? null : Math.round(distance * 10) / 10,
+      roadDistanceKm: roadDistance == null ? null : Math.round(roadDistance * 10) / 10,
       termsVersion: asset.termsVersion,
       expiresAt: new Date(Date.now() + 30 * 60 * 1000),
       createdAt: new Date(),
@@ -290,11 +309,12 @@ rentalsRouter.post("/bookings", requireAuth, async (req, res, next) => {
       return;
     }
 
-    const existingReq = await col("requests").findOne({
+    const requestFilter = {
       actorId: req.user!.id,
       action: "create_booking",
       idempotencyKey,
-    });
+    };
+    const existingReq = await col("requests").findOne(requestFilter);
     if (existingReq) {
       res.status(201).json(existingReq.outcome);
       return;
@@ -317,16 +337,26 @@ rentalsRouter.post("/bookings", requireAuth, async (req, res, next) => {
     }
 
     const asset = await col("assets").findOne({ _id: quote.assetId });
-    if (!asset || asset.termsVersion !== parsed.data.termsVersion) {
+    if (!asset || asset.moderationState !== "published" || asset.termsVersion !== parsed.data.termsVersion ||
+      quote.termsVersion !== parsed.data.termsVersion) {
       res.status(409).json({ error: { code: "TERMS_CHANGED", requestId: req.requestId, retryable: false, message: "Listing terms changed. Please review a new quote." } });
       return;
     }
 
+    let fieldId = quote.fieldId as string | null | undefined;
     if (parsed.data.planId) {
-      const plan = await col("plans").findOne({ _id: parsed.data.planId as any, ownerId: req.user!.id }, { projection: { _id: 1 } });
+      const plan = await col("plans").findOne({ _id: parsed.data.planId as any, ownerId: req.user!.id });
       if (!plan) {
         res.status(404).json({ error: { code: "NOT_FOUND", requestId: req.requestId, retryable: false, message: "Season plan not found." } });
         return;
+      }
+      if (fieldId && fieldId !== plan.fieldId) {
+        return rentalError(req, res, 422, "PLAN_FIELD_MISMATCH", "Choose a budget for the farmland used in this quote.");
+      }
+      fieldId ??= plan.fieldId;
+      if (parsed.data.replaceLineId && !(plan.costLines as CostLine[]).some((line) =>
+        line.id === parsed.data.replaceLineId && line.category === "equipment_estimate" && line.active)) {
+        return rentalError(req, res, 409, "ESTIMATE_CHANGED", "This equipment estimate has changed. Reopen the current budget.");
       }
     }
 
@@ -345,6 +375,10 @@ rentalsRouter.post("/bookings", requireAuth, async (req, res, next) => {
       localDates: quote.localDates,
       charges: quote.charges,
       eligibility: quote.eligibility,
+      transport: quote.transport,
+      fieldId: fieldId ?? null,
+      distanceKm: quote.distanceKm ?? null,
+      roadDistanceKm: quote.roadDistanceKm ?? null,
       planId: parsed.data.planId ?? null,
       replaceLineId: parsed.data.replaceLineId ?? null,
       termsVersion: parsed.data.termsVersion,
@@ -356,15 +390,32 @@ rentalsRouter.post("/bookings", requireAuth, async (req, res, next) => {
       updatedAt: now,
     };
 
-    await col("bookings").insertOne(bookingDoc as any);
     const outcome = { booking: { id: bookingId, ...bookingDoc } };
-    await col("requests").insertOne({
-      actorId: req.user!.id,
-      action: "create_booking",
-      idempotencyKey,
-      outcome,
-      createdAt: now,
-    });
+    try {
+      await getClient().withSession((session) => session.withTransaction(async () => {
+        await col("requests").insertOne({ ...requestFilter, outcome, createdAt: now }, { session });
+        if (await col("slots").findOne({ assetId: String(asset._id), localDate: { $in: quote.localDates } }, { session })) {
+          throw Object.assign(new Error("SLOT_TAKEN"), { code: "SLOT_TAKEN" });
+        }
+        await col("bookings").insertOne(bookingDoc as any, { session });
+        if (fieldId && quote.transport && quote.transport.mode !== "self_pickup") {
+          const field = await col("fields").findOne({ _id: fieldId as any, ownerId: req.user!.id }, { session });
+          if (field) {
+            const destination = getRentalField(field);
+            if (destination.coordinates) await saveDestination(bookingDoc, { name: destination.name, coordinates: destination.coordinates }, session);
+          }
+        }
+      }));
+    } catch (err) {
+      if (typeof err === "object" && err && "code" in err && err.code === "SLOT_TAKEN") {
+        return rentalError(req, res, 409, "SLOT_TAKEN", "One of these dates was just reserved. Choose new dates.");
+      }
+      if (typeof err === "object" && err && "code" in err && err.code === 11000) {
+        const previous = await col("requests").findOne(requestFilter);
+        if (previous) return res.status(201).json(previous.outcome);
+      }
+      throw err;
+    }
 
     res.status(201).json(outcome);
   } catch (err) {
@@ -396,6 +447,9 @@ rentalsRouter.post("/bookings/:id/actions", requireAuth, async (req, res, next) 
 
     const { action, expectedVersion, reason } = parsed.data;
     const now = new Date();
+    if (booking.version !== expectedVersion) {
+      return rentalError(req, res, 409, "VERSION_CONFLICT", "Booking state changed. Refresh and try again.");
+    }
 
     if (action === "accept") {
       if (!isOwner) {
@@ -414,6 +468,11 @@ rentalsRouter.post("/bookings/:id/actions", requireAuth, async (req, res, next) 
 
       try {
         await session.withTransaction(async () => {
+          const listing = await col("assets").findOne({ _id: booking.assetId }, { session });
+          if (!listing || listing.moderationState !== "published" || listing.termsVersion !== booking.termsVersion ||
+            !evaluateRentalEligibility(booking.charges as RentalChargeBreakdown, (listing.comparableQuotes ?? []) as BenchmarkQuote[]).eligible) {
+            throw Object.assign(new Error("TERMS_CHANGED"), { code: "TERMS_CHANGED" });
+          }
           // 1. Conditionally transition REQUESTED -> CONFIRMED
           const bkRes = await col("bookings").findOneAndUpdate(
             { _id: booking._id, state: "REQUESTED", version: expectedVersion },
@@ -448,15 +507,19 @@ rentalsRouter.post("/bookings/:id/actions", requireAuth, async (req, res, next) 
           }
 
           // 3. Update linked farmer budget plan once
-          if (booking.planId) {
-            const plan = await col("plans").findOne({ _id: booking.planId, ownerId: booking.renterId }, { session });
+          if (booking.planId || booking.fieldId) {
+            const planFilter = booking.planId ? { _id: booking.planId } : { fieldId: booking.fieldId };
+            const plan = await col("plans").findOne({ ...planFilter, ownerId: booking.renterId }, { session, sort: { updatedAt: -1 } });
             if (plan) {
               const totalPaise = Number(booking.eligibility?.totalPaise ?? 0);
-              const { updatedLines, savedPaise } = applyConfirmedRentalToCostLines(plan.costLines as CostLine[], {
+              const costLines = plan.costLines as CostLine[];
+              const replaceLineId = costLines.find((line) =>
+                line.id === booking.replaceLineId && line.category === "equipment_estimate" && line.active)?.id;
+              const { updatedLines, savedPaise } = applyConfirmedRentalToCostLines(costLines, {
                 bookingId: String(booking._id),
                 label: `${booking.assetTitle} (Confirmed Rental)`,
                 rentalTotalPaise: totalPaise,
-                replaceLineId: booking.replaceLineId ?? undefined,
+                replaceLineId,
               });
 
               budgetNotice =
@@ -472,6 +535,11 @@ rentalsRouter.post("/bookings/:id/actions", requireAuth, async (req, res, next) 
                 },
                 { session }
               );
+              if (!booking.planId) {
+                const planId = String(plan._id);
+                await col("bookings").updateOne({ _id: booking._id }, { $set: { planId } }, { session });
+                updatedBooking.planId = planId;
+              }
             }
           }
 
@@ -491,6 +559,9 @@ rentalsRouter.post("/bookings/:id/actions", requireAuth, async (req, res, next) 
           );
         });
       } catch (err: any) {
+        if (err?.code === "TERMS_CHANGED") {
+          return rentalError(req, res, 409, "TERMS_CHANGED", "The listing terms or benchmark changed. The renter needs a fresh quote.");
+        }
         if (err?.code === "SLOT_TAKEN") {
           res.status(409).json({
             error: {
@@ -532,44 +603,58 @@ rentalsRouter.post("/bookings/:id/actions", requireAuth, async (req, res, next) 
         },
         { returnDocument: "after" }
       );
-      res.json({ booking: { id: String(updated!._id), ...updated } });
+      if (!updated) return rentalError(req, res, 409, "VERSION_CONFLICT", "Booking state changed. Refresh and try again.");
+      res.json({ booking: { id: String(updated._id), ...updated } });
       return;
     }
 
-    if (action === "cancel" && (isOwner || isRenter) && (booking.state === "REQUESTED" || booking.state === "CONFIRMED")) {
-      await col("slots").deleteMany({ bookingId: String(booking._id) });
-      if (booking.planId && booking.state === "CONFIRMED") {
-        const plan = await col("plans").findOne({ _id: booking.planId, ownerId: booking.renterId });
-        if (plan) {
-          const reverted = revertCancelledRentalInCostLines(plan.costLines as CostLine[], String(booking._id));
-          await col("plans").updateOne(
-            { _id: plan._id },
-            {
-              $set: {
-                costLines: reverted,
-                lastRentalNotice: `Rental cancelled — original estimate restored.`,
-                needsRefresh: true,
-                updatedAt: now,
-              },
-              $inc: { version: 1 },
-            }
-          );
-        }
+    const canCancel = action === "cancel" && (booking.state === "REQUESTED" || booking.state === "CONFIRMED");
+    const canReturn = action === "return" && booking.state === "ACTIVE";
+    if (canCancel || canReturn) {
+      if (canReturn && booking.tracking?.collection && booking.tracking.collection.status !== "handed_over") {
+        return rentalError(req, res, 409, "TRACKING_STATE", "Confirm collection handover before marking the equipment returned.");
       }
-      const updated = await col("bookings").findOneAndUpdate(
-        { _id: booking._id, version: expectedVersion },
-        {
-          $set: { state: "CANCELLED", updatedAt: now },
-          $inc: { version: 1 },
-          $push: { history: { state: "CANCELLED", actorId: req.user!.id, at: now.toISOString(), note: reason ?? "Cancelled before handover" } } as any,
-        },
-        { returnDocument: "after" }
-      );
-      res.json({ booking: { id: String(updated!._id), ...updated } });
+      const state = canCancel ? "CANCELLED" : "RETURNED";
+      const updated = await getClient().withSession((session) => session.withTransaction(async () => {
+        const result = await col("bookings").findOneAndUpdate(
+          { _id: booking._id, version: expectedVersion, state: booking.state },
+          {
+            $set: { state, updatedAt: now },
+            $inc: { version: 1 },
+            $push: { history: { state, actorId: req.user!.id, at: now.toISOString(), note: reason ?? (canCancel ? "Cancelled before handover" : "Equipment returned") } } as any,
+          },
+          { session, returnDocument: "after" },
+        );
+        if (!result) return null;
+        await col("slots").deleteMany({ bookingId: String(booking._id) }, { session });
+        await eraseTrackingLocation(booking._id, session);
+        await col("rentalDestinations").deleteOne({ _id: booking._id }, { session });
+        if (canCancel && result.planId && booking.state === "CONFIRMED") {
+          const plan = await col("plans").findOne({ _id: result.planId, ownerId: booking.renterId }, { session });
+          if (plan) {
+            await col("plans").updateOne(
+              { _id: plan._id },
+              {
+                $set: {
+                  costLines: revertCancelledRentalInCostLines(plan.costLines as CostLine[], String(booking._id)),
+                  lastRentalNotice: "Cancelled rental cost removed from your budget.",
+                  needsRefresh: true, updatedAt: now,
+                },
+                $inc: { version: 1 },
+              },
+              { session },
+            );
+          }
+        }
+        return result;
+      }));
+      if (!updated) return rentalError(req, res, 409, "VERSION_CONFLICT", "Booking state changed. Refresh and try again.");
+      res.json({ booking: { id: String(updated._id), ...updated } });
       return;
     }
 
     if (action === "handover" && booking.state === "CONFIRMED") {
+      if (booking.tracking?.delivery) return rentalError(req, res, 409, "TRACKING_STATE", "Confirm handover from the delivery tracking screen.");
       const updated = await col("bookings").findOneAndUpdate(
         { _id: booking._id, version: expectedVersion },
         {
@@ -579,22 +664,8 @@ rentalsRouter.post("/bookings/:id/actions", requireAuth, async (req, res, next) 
         },
         { returnDocument: "after" }
       );
-      res.json({ booking: { id: String(updated!._id), ...updated } });
-      return;
-    }
-
-    if (action === "return" && booking.state === "ACTIVE") {
-      await col("slots").deleteMany({ bookingId: String(booking._id) });
-      const updated = await col("bookings").findOneAndUpdate(
-        { _id: booking._id, version: expectedVersion },
-        {
-          $set: { state: "RETURNED", updatedAt: now },
-          $inc: { version: 1 },
-          $push: { history: { state: "RETURNED", actorId: req.user!.id, at: now.toISOString(), note: "Equipment returned" } } as any,
-        },
-        { returnDocument: "after" }
-      );
-      res.json({ booking: { id: String(updated!._id), ...updated } });
+      if (!updated) return rentalError(req, res, 409, "VERSION_CONFLICT", "Booking state changed. Refresh and try again.");
+      res.json({ booking: { id: String(updated._id), ...updated } });
       return;
     }
 
@@ -608,7 +679,8 @@ rentalsRouter.post("/bookings/:id/actions", requireAuth, async (req, res, next) 
         },
         { returnDocument: "after" }
       );
-      res.json({ booking: { id: String(updated!._id), ...updated } });
+      if (!updated) return rentalError(req, res, 409, "VERSION_CONFLICT", "Booking state changed. Refresh and try again.");
+      res.json({ booking: { id: String(updated._id), ...updated } });
       return;
     }
 
@@ -623,7 +695,8 @@ rentalsRouter.post("/bookings/:id/actions", requireAuth, async (req, res, next) 
         },
         { returnDocument: "after" }
       );
-      res.json({ booking: { id: String(updated!._id), ...updated } });
+      if (!updated) return rentalError(req, res, 409, "VERSION_CONFLICT", "Booking state changed. Refresh and try again.");
+      res.json({ booking: { id: String(updated._id), ...updated } });
       return;
     }
 

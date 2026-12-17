@@ -4,6 +4,7 @@ import { z } from "zod";
 import { evaluateRentalEligibility, type BenchmarkQuote, type RentalChargeBreakdown } from "../../domain/index.js";
 import { col, getClient } from "../db.js";
 import { requireAuth, requireRole } from "../middleware/auth.js";
+import { eraseTrackingLocation } from "../services/tracking.js";
 
 export const reviewRouter = Router();
 const decisionReason = z.string().trim().min(3).max(240);
@@ -130,6 +131,8 @@ reviewRouter.post("/bookings/:id/disputes", requireAuth, async (req, res, next) 
         { session, returnDocument: "before" }
       );
       if (!booking) return await col("bookings").findOne(bookingFilter, { session }) ? "conflict" : "missing";
+      await eraseTrackingLocation(booking._id, session);
+      await col("rentalDestinations").deleteOne({ _id: booking._id }, { session });
 
       await col("disputes").insertOne({
         _id: disputeId as any,

@@ -1,4 +1,15 @@
+import fs from "node:fs";
+import path from "node:path";
 import express from "express";
+
+if (process.env.NODE_ENV !== "test") {
+  for (const envPath of [path.resolve(process.cwd(), ".env"), path.resolve(process.cwd(), "backend/.env")]) {
+    if (fs.existsSync(envPath) && typeof process.loadEnvFile === "function") {
+      process.loadEnvFile(envPath);
+      break;
+    }
+  }
+}
 import cors from "cors";
 import helmet from "helmet";
 import cookieParser from "cookie-parser";
@@ -12,6 +23,7 @@ import { plansRouter } from "./routes/plans.js";
 import { rentalsRouter } from "./routes/rentals.js";
 import { reportsRouter } from "./routes/reports.js";
 import { reviewRouter } from "./routes/review.js";
+import { trackingRouter } from "./routes/tracking.js";
 
 const ERROR_WINDOW_SECONDS = 300;
 
@@ -32,7 +44,17 @@ export function createApp() {
   app.use(helmet({ crossOriginResourcePolicy: { policy: "cross-origin" } }));
   app.use(
     cors({
-      origin: allowedOrigin,
+      origin: (origin, callback) => {
+        if (
+          !origin ||
+          origin === allowedOrigin ||
+          /^http:\/\/(localhost|127\.0\.0\.1|192\.168\.\d+\.\d+|10\.\d+\.\d+\.\d+):(3000|8081|19006)$/.test(origin)
+        ) {
+          callback(null, true);
+          return;
+        }
+        callback(null, false);
+      },
       credentials: true,
     })
   );
@@ -75,6 +97,7 @@ export function createApp() {
   app.use("/api/v1", farmRouter);
   app.use("/api/v1", plansRouter);
   app.use("/api/v1", rentalsRouter);
+  app.use("/api/v1", trackingRouter);
   app.use("/api/v1", reportsRouter);
   app.use("/api/v1", reviewRouter);
   app.use("/api/v1", assistantRouter);
@@ -98,11 +121,12 @@ export function createApp() {
 const port = Number(process.env.PORT ?? 4000);
 
 if (process.env.NODE_ENV !== "test") {
+  const host = process.env.HOST ?? "0.0.0.0";
   connectDb()
     .then(() => {
       const app = createApp();
-      app.listen(port, "127.0.0.1", () => {
-        console.log(`FarmWise API listening on http://127.0.0.1:${port}`);
+      app.listen(port, host, () => {
+        console.log(`FarmWise API listening on http://${host}:${port}`);
       });
     })
     .catch((err) => {

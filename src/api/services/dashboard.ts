@@ -24,6 +24,8 @@ import {
   type WeatherForecastResponse,
 } from "../../providers/index.js";
 import { col } from "../db.js";
+import { discoverRentals, getRentalField, type DiscoveryOptions } from "./rentals.js";
+import { indianLocalDate } from "../../domain/transport.js";
 
 export interface SectionMetadata {
   source: string;
@@ -75,6 +77,10 @@ export interface EquipmentSummaryItem {
   villageName: string;
   sameVillage: boolean;
   distanceKm: number | null;
+  roadDistanceKm?: number | null;
+  deliveryEtaMinutes?: number | null;
+  transport?: Awaited<ReturnType<typeof discoverRentals>>["assets"][number]["transport"];
+  cashDuePaise?: number;
   isDemoListing: boolean;
   unitLabel: string;
   totalPaise: number;
@@ -164,32 +170,24 @@ export interface FieldDashboardSnapshot {
   };
   equipment: {
     items: EquipmentSummaryItem[];
+    search?: { radiusKm: number; dates: string[]; transportMode: string | null };
+    bookings?: Array<{ id: string; title: string; state: string; startDate: string; endDate: string; totalPaise: number; cashDuePaise: number; transport: EquipmentSummaryItem["transport"] }>;
     metadata: SectionMetadata;
   };
   prioritisedNextStep: PrioritisedNextStep;
   verifiedFacts: VerifiedFact[];
 }
 
-function haversineKm(lat1: number, lon1: number, lat2: number, lon2: number): number {
-  const toRad = (d: number) => (d * Math.PI) / 180;
-  const R = 6371;
-  const dLat = toRad(lat2 - lat1);
-  const dLon = toRad(lon2 - lon1);
-  const a =
-    Math.sin(dLat / 2) ** 2 +
-    Math.cos(toRad(lat1)) * Math.cos(toRad(lat2)) * Math.sin(dLon / 2) ** 2;
-  return Number((R * 2 * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a))).toFixed(1));
+function getNextSevenIsoDates(nowMs: number): string[] {
+  return Array.from({ length: 7 }, (_, offset) => indianLocalDate(new Date(nowMs + 86_400_000 * offset)));
 }
 
-function getNextSevenIsoDates(nowMs: number): string[] {
-  const out: string[] = [];
-  const base = new Date(nowMs);
-  for (let i = 0; i < 7; i++) {
-    const d = new Date(base);
-    d.setUTCDate(d.getUTCDate() + i);
-    out.push(d.toISOString().slice(0, 10));
-  }
-  return out;
+async function readFieldRentalBookings(userId: string, fieldId: string) {
+  const plans = await col("plans").find({ ownerId: userId, fieldId }).project({ _id: 1 }).toArray();
+  return col("bookings").find({
+    renterId: userId,
+    $or: [{ fieldId }, { fieldId: null, planId: { $in: plans.map(({ _id }) => String(_id)) } }],
+  }).sort({ createdAt: -1 }).limit(10).toArray();
 }
 
 function summarizeCropCard(evalRes: CropEvaluationResult): CropCardSummary {
@@ -285,7 +283,7 @@ function choosePrioritisedNextStep(params: {
 export async function buildFieldDashboardSnapshot(
   userId: string,
   fieldDoc: Record<string, any>,
-  options?: { refreshWeather?: boolean }
+  options?: { refreshWeather?: boolean; rentals?: Pick<DiscoveryOptions, "radiusKm" | "dates" | "transportMode" | "category" | "maxPayablePaise"> }
 ): Promise<FieldDashboardSnapshot> {
   const nowMs = Date.now();
   const generatedAt = new Date(nowMs).toISOString();
@@ -316,7 +314,7 @@ export async function buildFieldDashboardSnapshot(
 
   const nextDates = getNextSevenIsoDates(nowMs);
 
-  const [weatherRes, soilDocsRes, reportsRes, rulesRes, plansRes, assetsRes, slotsRes] = await Promise.allSettled([
+  const [weatherRes, soilDocsRes, reportsRes, rulesRes, plansRes, assetsRes, bookingsRes] = await Promise.allSettled([
     fetchSevenDayWeather(village.centroid.lat, village.centroid.lon, areaLabel, {
       forceRefresh: options?.refreshWeather,
       nowMs,
@@ -325,8 +323,8 @@ export async function buildFieldDashboardSnapshot(
     col("soilReports").find({ ownerId: userId, fieldId, status: "confirmed" }).sort({ testDate: -1 }).limit(1).toArray(),
     col("cropRules").find({ status: "approved" }).toArray(),
     col("plans").find({ ownerId: userId }).sort({ updatedAt: -1 }).toArray(),
-    col("assets").find({ moderationState: "published" }).toArray(),
-    col("slots").find({ localDate: { $in: nextDates } }).toArray(),
+    discoverRentals({ field: getRentalField(fieldDoc), availabilityDates: options?.rentals?.dates ?? nextDates, ...options?.rentals }),
+    readFieldRentalBookings(userId, fieldId),
   ]);
 
   // 1. Weather Section
@@ -491,51 +489,32 @@ export async function buildFieldDashboardSnapshot(
     status: plansRes.status === "fulfilled" ? "ok" : "partial",
   };
 
-  // 5. Nearby Equipment Listings
-  const assets = assetsRes.status === "fulfilled" ? assetsRes.value : [];
-  const slots = slotsRes.status === "fulfilled" ? slotsRes.value : [];
-  const slotsByAsset = new Map<string, string[]>();
-  for (const s of slots) {
-    const aid = String(s.assetId);
-    const list = slotsByAsset.get(aid) ?? [];
-    list.push(String(s.localDate));
-    slotsByAsset.set(aid, list);
-  }
-
-  const todayIso = nextDates[0];
-  const equipmentItems: EquipmentSummaryItem[] = assets
-    .map((a) => {
-      const charges = a.charges as RentalChargeBreakdown & { unitLabel?: string };
-      const quotes = (a.comparableQuotes ?? []) as BenchmarkQuote[];
-      const eligibility = evaluateRentalEligibility(charges, quotes);
-      const reservedDates = slotsByAsset.get(String(a._id)) ?? [];
-      const assetCoords = a.publicLocation?.coordinates as [number, number] | undefined;
-      const distanceKm = assetCoords ? haversineKm(soilLat, soilLon, assetCoords[1], assetCoords[0]) : null;
-      return {
-        id: String(a._id),
-        title: String(a.title),
-        category: String(a.category),
-        villageCode: String(a.villageCode),
-        villageName: String(a.villageName),
-        sameVillage: String(a.villageCode) === village.villageCode,
-        distanceKm,
-        isDemoListing: isDemoEnvironment || String(a.ownerId ?? "").startsWith("u_"),
-        unitLabel: charges.unitLabel ?? "day",
-        totalPaise: eligibility.totalPaise,
-        baseRatePaise: charges.baseRatePaise,
-        deliveryPaise: charges.deliveryPaise,
-        refundableDepositPaise: charges.refundableDepositPaise,
-        referencePaise: eligibility.referencePaise,
-        savingPaise: eligibility.savingPaise,
-        savingPct: eligibility.savingPct,
-        quoteCount: eligibility.quoteCount,
-        availableToday: !reservedDates.includes(todayIso),
-        reservedDatesNext7Days: reservedDates,
-      };
-    })
-    .filter((item) => item.referencePaise !== null)
-    .sort((a, b) => Number(b.sameVillage) - Number(a.sameVillage) || b.savingPct - a.savingPct)
-    .slice(0, 4);
+  // 5. Share the same discovery, prices and slot data with the rental screens and MOTI.
+  const equipmentItems: EquipmentSummaryItem[] = (assetsRes.status === "fulfilled"
+    ? assetsRes.value.assets : [])
+    .filter((asset) => asset.distanceKm !== null && asset.eligibility.eligible && asset.transport)
+    .map((asset) => ({
+      id: asset.id, title: String(asset.title), category: String(asset.category),
+      villageCode: String(asset.villageCode), villageName: String(asset.villageName),
+      sameVillage: String(asset.villageCode) === village.villageCode,
+      distanceKm: asset.distanceKm, roadDistanceKm: asset.roadDistanceKm,
+      deliveryEtaMinutes: asset.deliveryEtaMinutes, transport: asset.transport,
+      isDemoListing: asset.isDemoListing, unitLabel: "day",
+      totalPaise: asset.eligibility.totalPaise, cashDuePaise: asset.eligibility.cashDuePaise,
+      baseRatePaise: asset.charges.baseRatePaise, deliveryPaise: asset.charges.deliveryPaise,
+      refundableDepositPaise: asset.eligibility.refundableDepositPaise,
+      referencePaise: asset.eligibility.referencePaise, savingPaise: asset.eligibility.savingPaise,
+      savingPct: asset.eligibility.savingPct, quoteCount: asset.eligibility.quoteCount,
+      availableToday: !asset.reservedDates.includes(nextDates[0]), reservedDatesNext7Days: asset.reservedDates,
+    }))
+    .slice(0, 12);
+  const rentalBookings = bookingsRes.status === "fulfilled" ? bookingsRes.value.map((booking) => ({
+    id: String(booking._id), title: String(booking.assetTitle), state: String(booking.state),
+    startDate: String(booking.startDate), endDate: String(booking.endDate),
+    totalPaise: Number(booking.eligibility?.totalPaise ?? 0),
+    cashDuePaise: Number(booking.eligibility?.cashDuePaise ?? booking.eligibility?.totalPaise ?? 0),
+    transport: booking.transport ?? null,
+  })) : [];
 
   const equipmentMeta: SectionMetadata = {
     source: "Verified Community Equipment Directory",
@@ -774,6 +753,8 @@ export async function buildFieldDashboardSnapshot(
     },
     equipment: {
       items: equipmentItems,
+      bookings: rentalBookings,
+      search: { radiusKm: options?.rentals?.radiusKm ?? 10, dates: options?.rentals?.dates ?? [], transportMode: options?.rentals?.transportMode ?? null },
       metadata: equipmentMeta,
     },
     prioritisedNextStep,

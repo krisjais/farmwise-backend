@@ -6,6 +6,7 @@ import { col } from "../db.js";
 import { requireAuth } from "../middleware/auth.js";
 import { askFarmWiseAssistant, generateRuleBasedAnswer } from "../services/assistant.js";
 import { buildFieldDashboardSnapshot } from "../services/dashboard.js";
+import { rentalSearchFromMessage } from "../services/rentals.js";
 
 export const assistantRouter = Router();
 
@@ -173,9 +174,10 @@ assistantRouter.post("/assistant/ask", requireAuth, async (req, res, next) => {
 
     // 3. Build current verified dashboard snapshot (always fetch fresh weather for weather questions or expired cache)
     const isWeatherQuestion = /(baarish|barish|rain|weather|mausam|havaman|forecast|temp|पाऊस|हवामान|बारिश|मौसम)/i.test(message);
-    let snapshot = await buildFieldDashboardSnapshot(req.user!.id, field, { refreshWeather: isWeatherQuestion });
+    const rentals = rentalSearchFromMessage(message);
+    let snapshot = await buildFieldDashboardSnapshot(req.user!.id, field, { refreshWeather: isWeatherQuestion, rentals });
     if (snapshot.weather.data?.expired) {
-      snapshot = await buildFieldDashboardSnapshot(req.user!.id, field, { refreshWeather: true });
+      snapshot = await buildFieldDashboardSnapshot(req.user!.id, field, { refreshWeather: true, rentals });
     }
     const snapshotUpdated = Boolean(dashboardVersion && dashboardVersion !== snapshot.dashboardVersion);
 

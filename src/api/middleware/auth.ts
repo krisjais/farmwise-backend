@@ -59,9 +59,20 @@ export function requestIdMiddleware(req: Request, res: Response, next: NextFunct
   next();
 }
 
+export function extractSessionToken(req: Request): string | undefined {
+  const cookieToken = req.cookies?.fw_session as string | undefined;
+  if (cookieToken) return cookieToken;
+  const authHeader = req.headers.authorization;
+  if (typeof authHeader === "string" && authHeader.startsWith("Bearer ")) {
+    const bearer = authHeader.slice(7).trim();
+    if (bearer) return bearer;
+  }
+  return undefined;
+}
+
 export async function attachSessionMiddleware(req: Request, _res: Response, next: NextFunction): Promise<void> {
   try {
-    const token = req.cookies?.fw_session as string | undefined;
+    const token = extractSessionToken(req);
     if (!token) {
       next();
       return;

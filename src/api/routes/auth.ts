@@ -3,6 +3,7 @@ import { Router, type Response } from "express";
 import { z } from "zod";
 import { col } from "../db.js";
 import {
+  extractSessionToken,
   hashPassword,
   hashToken,
   normalizeContact,
@@ -68,6 +69,7 @@ async function issueSession(
     roles: (user.roles as UserRole[]) ?? ["farmer"],
     locale: (user.locale as string) ?? "en-IN",
     isDemo: Boolean(user.isDemo),
+    sessionToken: rawToken,
   };
 }
 
@@ -217,7 +219,7 @@ authRouter.patch("/me", requireAuth, async (req, res, next) => {
 
 authRouter.delete("/auth/session", async (req, res, next) => {
   try {
-    const token = req.cookies?.fw_session as string | undefined;
+    const token = extractSessionToken(req);
     if (token) {
       await col("sessions").updateOne({ tokenHash: hashToken(token) }, { $set: { revokedAt: new Date() } });
     }

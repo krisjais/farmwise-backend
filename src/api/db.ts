@@ -58,9 +58,13 @@ export async function ensureIndexes(db: Db): Promise<void> {
     db.collection("assets").createIndex({ ownerId: 1, moderationState: 1 }),
     db.collection("slots").createIndex({ assetId: 1, localDate: 1 }, { unique: true }),
     db.collection("bookings").createIndex({ renterId: 1, state: 1 }),
+    db.collection("bookings").createIndex({ renterId: 1, fieldId: 1, planId: 1, state: 1 }),
     db.collection("bookings").createIndex({ ownerId: 1, state: 1 }),
     db.collection("requests").createIndex({ actorId: 1, action: 1, idempotencyKey: 1 }, { unique: true }),
     db.collection("jobs").createIndex({ status: 1, nextRunAt: 1 }),
+    db.collection("rentalGps").createIndex({ expiresAt: 1 }, { expireAfterSeconds: 0 }),
+    db.collection("rentalDestinations").createIndex({ expiresAt: 1 }, { expireAfterSeconds: 0 }),
+    db.collection("rentalHandoverCodes").createIndex({ expiresAt: 1 }, { expireAfterSeconds: 0 }),
     db.collection("audit").createIndex({ createdAt: -1 }),
   ]);
 }

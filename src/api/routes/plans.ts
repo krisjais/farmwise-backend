@@ -6,8 +6,9 @@ import {
   normalizeArea,
   type CostLine,
 } from "../../domain/index.js";
-import { col } from "../db.js";
+import { col, getClient } from "../db.js";
 import { requireAuth } from "../middleware/auth.js";
+import { rentalExpenseLine, unassignedRentalFilter } from "../services/rentals.js";
 
 export const plansRouter = Router();
 
@@ -43,7 +44,8 @@ plansRouter.get("/plans", requireAuth, async (req, res, next) => {
         scenarios,
       };
     });
-    res.json({ plans });
+    const unassigned = fieldId ? await col("bookings").find(unassignedRentalFilter(req.user!.id, fieldId)).toArray() : [];
+    res.json({ plans, unassignedRentals: unassigned.map(rentalExpenseLine) });
   } catch (err) {
     next(err);
   }
@@ -74,13 +76,30 @@ plansRouter.post("/plans", requireAuth, async (req, res, next) => {
       areaHectares: hectares,
       expectedSaleableQuintals: parsed.data.expectedSaleableQuintals,
       expectedPricePerQuintalPaise: parsed.data.expectedPricePerQuintalPaise,
-      costLines: parsed.data.costLines,
+      costLines: parsed.data.costLines.filter((line) => line.category !== "equipment_rental" && !line.linkedBookingId),
       version: 1,
       needsRefresh: false,
       createdAt: new Date(),
       updatedAt: new Date(),
     };
-    await col("plans").insertOne(doc as any);
+    const assignmentFilter = unassignedRentalFilter(req.user!.id, parsed.data.fieldId);
+    if (await col("bookings").findOne(assignmentFilter, { projection: { _id: 1 } })) {
+      doc.costLines = await getClient().withSession((session) => session.withTransaction(async () => {
+        const rentals = await col("bookings").find(assignmentFilter, { session }).toArray();
+        const costLines = [...doc.costLines, ...rentals.map(rentalExpenseLine)];
+        await col("plans").insertOne({ ...doc, costLines } as any, { session });
+        if (rentals.length) {
+          await col("bookings").updateMany(
+            { ...assignmentFilter, _id: { $in: rentals.map((rental) => rental._id) } },
+            { $set: { planId: id }, $inc: { version: 1 } },
+            { session },
+          );
+        }
+        return costLines;
+      }));
+    } else {
+      await col("plans").insertOne(doc as any);
+    }
 
     const scenarios = generateFourScenarios({
       areaAcres: acres,
@@ -105,7 +124,15 @@ plansRouter.post("/plans/:id/scenarios", requireAuth, async (req, res, next) => 
     }
     const expectedSaleableQuintals = Number(req.body.expectedSaleableQuintals ?? existing.expectedSaleableQuintals);
     const expectedPricePerQuintalPaise = Number(req.body.expectedPricePerQuintalPaise ?? existing.expectedPricePerQuintalPaise);
-    const costLines = (req.body.costLines ?? existing.costLines) as CostLine[];
+    const current = existing.costLines as CostLine[];
+    const confirmed = current.filter((line) => line.category === "equipment_rental" && line.linkedBookingId);
+    const replaced = new Set(confirmed.map((line) => line.replacesLineId).filter(Boolean));
+    const supplied = (req.body.costLines ?? current) as CostLine[];
+    const costLines = [
+      ...supplied.filter((line) => line.category !== "equipment_rental" && !line.linkedBookingId)
+        .map((line) => replaced.has(line.id) ? { ...line, active: false } : line),
+      ...confirmed,
+    ];
 
     // Save immutable snapshot of previous version
     await col("planVersions").insertOne({
@@ -118,7 +145,7 @@ plansRouter.post("/plans/:id/scenarios", requireAuth, async (req, res, next) => 
     });
 
     const updated = await col("plans").findOneAndUpdate(
-      { _id: existing._id, ownerId: req.user!.id },
+      { _id: existing._id, ownerId: req.user!.id, version: existing.version },
       {
         $set: {
           expectedSaleableQuintals,
@@ -131,6 +158,10 @@ plansRouter.post("/plans/:id/scenarios", requireAuth, async (req, res, next) => 
       },
       { returnDocument: "after" }
     );
+    if (!updated) {
+      res.status(409).json({ error: { code: "PLAN_CHANGED", requestId: req.requestId, retryable: true, message: "Reload the budget. A rental or another update changed this plan." } });
+      return;
+    }
 
     const scenarios = generateFourScenarios({
       areaAcres: Number(updated!.areaAcres),

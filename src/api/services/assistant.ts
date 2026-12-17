@@ -5,6 +5,7 @@ import type { FieldDashboardSnapshot, VerifiedFact } from "./dashboard.js";
 import { FARMWISE_AI_SYSTEM_PROMPT } from "./soilReport.js";
 import { executeMotiTools } from "./motiTools.js";
 import { retrieveAgriKnowledge, sanitizeUntrustedText } from "./agriKnowledge.js";
+import { availableLegs, canTrackLeg, findParticipantBooking, trackingSnapshot, type TrackingStatus } from "./tracking.js";
 
 export const ALLOWED_ACTION_IDS = [
   "OPEN_HOURLY_FORECAST",
@@ -110,8 +111,9 @@ export function detectLanguage(message: string, preferredLocale?: LocaleCode): "
   const lower = message.toLowerCase();
   const hinglishHits = [
     "aaj", "baarish", "barish", "hogi", "khet", "dhaan", "dhan", "mujhe", "paas",
-    "chahiye", "kitna", "bachega", "lene", "paani", "pani", "mitti", "fasal",
-    "batao", "mein", "sakta", "sakti", "hai", "kya", "kaise", "kamai", "bhav", "ka ", "se ",
+    "chahiye", "kitna", "kitni", "bachega", "lene", "paani", "pani", "mitti", "fasal",
+    "batao", "mein", "sakta", "sakti", "hai", "kya", "kaise", "kamai", "bhav",
+    "mera", "mere", "door", "kab", "tak", "pahunche", "kharcha", "kaunsa", "ka ", "se ",
   ].filter((tok) => lower.includes(tok));
 
   if (hinglishHits.length >= 2) {
@@ -144,12 +146,13 @@ function resolveCitations(sourceIds: string[], verifiedFacts: VerifiedFact[]): R
 function detectIntent(message: string) {
   const lower = message.toLowerCase();
   const isDiseaseOrPesticide = /(disease|pest|rog|keeda|kida|pesticide|dawai|fungicide|insecticide|spray|blight|stem borer|thrips|कीड|रोग|औषध|फवारणी|दवाई)/.test(lower);
-  const isSavingsMath =
-    (/(bachega|bachat|save|saving|बचत|बचेगा)/.test(lower) && /(\d+)/.test(lower)) ||
-    (/(pipe|पाईप|पाइप)/.test(lower) && /(\d+)/.test(lower));
+  const numericEstimate = /\d/.test(lower) && !/\d{4}-\d{2}-\d{2}|\d\s*(km|किमी)\b/.test(lower);
+  const isSavingsMath = numericEstimate && /(bachega|bachat|save|saving|बचत|बचेगा)/.test(lower);
   const isRainOrWeather = /(baarish|barish|rain|weather|mausam|havaman|forecast|temp|पाऊस|हवामान|बारिश|मौसम)/.test(lower);
   const isPumpSearch = /(pump|पंप|motor|diesel)/.test(lower);
-  const isEquipmentSearch = /(tractor|equipment|rent|rental|kiraya|avjare|भाडे|किराया|उपकरण|अवजारे|pipe)/.test(lower);
+  const isEquipmentSearch = /(tractor|equipment|rent|rental|kiraya|avjare|delivery.*(kharcha|cost|price)|डिलीवरी.*(खर्च|कीमत)|वाहतूक.*(खर्च|दर)|भाडे|किराया|उपकरण|अवजारे|pipe)/.test(lower);
+  const isBookingStatus = /(booking|reservation|बुकिंग|आरक्षण)/.test(lower) &&
+    /(status|my|show|request|confirm|cancel|स्थिति|मेरी|माझ|स्थिती)/.test(lower);
   const isCropCheck = /(dhaan|dhan|paddy|rice|soybean|onion|kanda|pyaj|crop|ugana|lagvad|सकता|भात|धान|कांदा|सोयाबीन|पीक|फसल)/.test(lower);
   const isBudgetOrMandi = /(earn|profit|loss|break-?even|budget|cost|mandi|price|bhav|rate|नफा|तोटा|दर|भाव|मुनाफा|बजट)/.test(lower);
 
@@ -159,6 +162,7 @@ function detectIntent(message: string) {
     isRainOrWeather,
     isPumpSearch,
     isEquipmentSearch,
+    isBookingStatus,
     isCropCheck,
     isBudgetOrMandi,
   };
@@ -174,8 +178,9 @@ function buildDeterministicSavingsReply(
   const pipesItem = snapshot.equipment.items.find((e) => e.category === "pipes");
   const estimateLine = snapshot.earnings.plan?.costLines.find((l) => l.category === "equipment_estimate" && l.active);
 
-  const benchmarkPaise = pipesItem?.referencePaise ?? estimateLine?.amountPaise ?? 50000;
-  const rentalPaise = enteredRupees !== null ? Math.round(enteredRupees * 100) : pipesItem?.totalPaise ?? 30000;
+  const benchmarkPaise = pipesItem?.referencePaise ?? estimateLine?.amountPaise;
+  const rentalPaise = enteredRupees !== null ? Math.round(enteredRupees * 100) : pipesItem?.totalPaise;
+  if (!benchmarkPaise || rentalPaise === undefined) return null;
   const savedPaise = benchmarkPaise - rentalPaise;
   const savedPct = benchmarkPaise > 0 ? Math.round((savedPaise / benchmarkPaise) * 100) : 0;
 
@@ -324,42 +329,78 @@ export function generateRuleBasedAnswer(
     };
   }
 
-  // 4. Equipment / Pump Search ("Mujhe paas mein pump chahiye")
+  if (intent.isBookingStatus) {
+    const bookings = snapshot.equipment.bookings ?? [];
+    const lines = bookings.slice(0, 3).map((booking) =>
+      `${booking.title}, ${booking.startDate} to ${booking.endDate} (exclusive), ${booking.state.toLowerCase()}, ${formatINR(booking.cashDuePaise)} payable.`);
+    return {
+      answer: lines.length ? lines.join(" ") : "I found no recent rental bookings linked to this farm.",
+      languageDetected: lang, sourceIds: [], citations: [], followUpQuestion: null,
+      action: { id: "OPEN_RENTALS", kind: "navigate", href: "/bookings", label: "View bookings" },
+      providerMode: "rule_based",
+    };
+  }
+
+  // Equipment answers use the same availability and transport totals as the marketplace.
   if (intent.isPumpSearch || intent.isEquipmentSearch) {
-    const targetCategory = intent.isPumpSearch ? "pump" : "pipes";
-    const match =
-      snapshot.equipment.items.find((e) => e.category === targetCategory) ??
-      snapshot.equipment.items[0];
+    const targetCategory = intent.isPumpSearch ? "pump" : /tractor/i.test(message) ? "tractor"
+      : /pipe|पाईप|पाइप/i.test(message) ? "pipes" : /generator/i.test(message) ? "generator" : null;
+    const match = targetCategory ? snapshot.equipment.items.find((item) => item.category === targetCategory) : snapshot.equipment.items[0];
     const sourceIds = match
       ? [facts.some((f) => f.sourceId === `equipment_${match.category}`) ? `equipment_${match.category}` : "field_profile"]
       : ["field_profile"];
+    const search = snapshot.equipment.search;
+    const params = new URLSearchParams();
+    if (targetCategory) params.set("category", targetCategory);
+    if (search?.radiusKm) params.set("radiusKm", String(search.radiusKm));
+    if (search?.dates.length) {
+      params.set("startDate", search.dates[0]);
+      params.set("endDate", new Date(Date.parse(search.dates.at(-1)!) + 86_400_000).toISOString().slice(0, 10));
+    }
+    if (search?.transportMode) params.set("transportMode", search.transportMode);
+    const baseAction = resolveAction(targetCategory === "pump" ? "OPEN_PUMP_RENTALS" : "OPEN_RENTALS", lang, field.id);
+    const action = baseAction ? { ...baseAction, href: `/rentals?${params}` } : null;
 
     if (!match) {
       return {
         answer:
           lang === "hinglish"
             ? `${field.villageName} ke paas abhi koi verified rental listing nahi dikh rahi hai.`
-            : `No verified equipment listings are currently available near ${field.villageName}.`,
+            : field.hasSavedPin
+              ? `I found no matching verified equipment within ${snapshot.equipment.search?.radiusKm ?? 10} km of your farmland.`
+              : "Save the active farmland pin to see nearby equipment and delivery prices.",
         languageDetected: lang,
         sourceIds,
         citations: resolveCitations(sourceIds, facts),
         followUpQuestion: null,
-        action: resolveAction(intent.isPumpSearch ? "OPEN_PUMP_RENTALS" : "OPEN_RENTALS", lang, field.id),
+        action,
         providerMode: "rule_based",
       };
     }
 
     const priceStr = formatINR(match.totalPaise);
-    const refStr = match.referencePaise ? formatINR(match.referencePaise) : null;
+    const depositNote = match.refundableDepositPaise ? formatINR(match.refundableDepositPaise) : null;
+    const distNote = match.roadDistanceKm != null ? `${match.roadDistanceKm} km` : match.distanceKm != null ? `${match.distanceKm} km` : null;
     let answer: string;
     if (lang === "hinglish") {
-      answer = `${match.villageName} mein ${match.title} ${priceStr}/${match.unitLabel} par uplabdh hai${refStr ? ` (local median ${refStr} se ${match.savingPct}% kam)` : ""}. Tarikh ke hisab se booking ki janch karni hogi.`;
+      answer = `${match.villageName} mein ${match.title}${distNote ? ` (${distNote})` : ""} ${priceStr}/${match.unitLabel} par uplabdh hai${depositNote ? ` (+ ${depositNote} refundable deposit)` : ""}. Tarikh ke hisab se booking ki janch karni hogi.`;
     } else if (lang === "hi-IN") {
-      answer = `${match.villageName} में ${match.title} ${priceStr}/${match.unitLabel} पर उपलब्ध है${refStr ? ` (बाजार औसत ${refStr} से ${match.savingPct}% कम)` : ""}। उपलब्धता आपकी तारीखों पर निर्भर करती है।`;
+      answer = `${match.villageName} में ${match.title}${distNote ? ` (${distNote})` : ""} ${priceStr}/${match.unitLabel} पर उपलब्ध है${depositNote ? ` (+ ${depositNote} वापसी योग्य जमा)` : ""}। उपलब्धता आपकी तारीखों पर निर्भर करती है।`;
     } else if (lang === "mr-IN") {
-      answer = `${match.villageName} येथे ${match.title} ${priceStr}/${match.unitLabel} दराने उपलब्ध आहे${refStr ? ` (स्थानिक सरासरी ${refStr} पेक्षा ${match.savingPct}% कमी)` : ""}. उपलब्धता निवडलेल्या तारखांवर अवलंबून आहे.`;
+      answer = `${match.villageName} येथे ${match.title}${distNote ? ` (${distNote})` : ""} ${priceStr}/${match.unitLabel} दराने उपलब्ध आहे${depositNote ? ` (+ ${depositNote} परत मिळणारी अनामत)` : ""}. उपलब्धता निवडलेल्या तारखांवर अवलंबून आहे.`;
     } else {
-      answer = `${match.title} is listed in ${match.villageName} at ${priceStr}/${match.unitLabel}${refStr ? ` (${match.savingPct}% below the ${refStr} local median)` : ""}. Availability depends on your rental dates.`;
+      const mode = match.transport?.mode === "self_pickup" ? "self-pickup"
+        : match.transport?.mode === "delivery_only" ? "delivery only"
+        : match.transport?.mode === "collection_only" ? "collection only" : "delivery and collection";
+      const distance = match.roadDistanceKm != null ? `${match.roadDistanceKm} km by road`
+        : match.distanceKm != null ? `${match.distanceKm} km straight-line` : null;
+      const hasDates = Boolean(snapshot.equipment.search?.dates.length);
+      answer = `${match.title} in ${match.villageName}${distance ? `, ${distance} from your farm` : ""}, is estimated at ${priceStr} ${hasDates ? "for those dates" : "for one day"} with ${mode}.`;
+      if (match.refundableDepositPaise) answer += ` Total payable is ${formatINR(match.cashDuePaise ?? match.totalPaise + match.refundableDepositPaise)}, including a ${formatINR(match.refundableDepositPaise)} refundable deposit.`;
+      if (match.deliveryEtaMinutes != null) answer += ` Estimated driving time is ${match.deliveryEtaMinutes} min.`;
+      if (match.transport?.collectionEtaMinutes != null) answer += ` Estimated collection drive is ${match.transport.collectionEtaMinutes} min.`;
+      if (match.transport?.pricingBasis === "straight_line") answer += " Transport is priced using straight-line distance.";
+      answer += hasDates ? " Those dates are currently clear. The owner must accept to reserve them." : " Choose your dates to check availability.";
     }
 
     return {
@@ -375,7 +416,7 @@ export function generateRuleBasedAnswer(
             : lang === "mr-IN"
               ? "तुम्हाला कोणत्या तारखांसाठी हे अवजार हवे आहे?"
               : "Which dates do you need the equipment?",
-      action: resolveAction(match.category === "pump" ? "OPEN_PUMP_RENTALS" : "OPEN_RENTALS", lang, field.id),
+      action,
       providerMode: "rule_based",
     };
   }
@@ -514,6 +555,53 @@ export function generateRuleBasedAnswer(
   };
 }
 
+const deliveryStatuses: Record<TrackingStatus, [string, string, string, string]> = {
+  pending: ["awaiting dispatch", "भेजने की प्रतीक्षा", "पाठवण्याची प्रतीक्षा", "abhi dispatch nahi hua"],
+  prepared: ["equipment prepared", "उपकरण तैयार", "अवजार तयार", "equipment taiyar hai"],
+  scheduled: ["collection scheduled", "वापसी तय", "परत नेण्याची वेळ ठरली", "collection schedule ho gayi"],
+  started: ["dispatch started", "भेजना शुरू", "पाठवण्यास सुरुवात", "dispatch shuru ho gaya"],
+  en_route: ["on the way", "रास्ते में", "रस्त्यात", "raste mein hai"],
+  arrived: ["arrived at the farm", "खेत पर पहुँचा", "शेतावर पोहोचले", "khet par pahunch gaya"],
+  handed_over: ["handover confirmed", "सुपुर्दगी की पुष्टि हुई", "सुपूर्दगी निश्चित झाली", "handover confirm ho gaya"],
+  paused: ["location sharing paused", "स्थान साझा करना रुका", "स्थान शेअरिंग थांबले", "location sharing ruki hai"],
+};
+
+async function deliveryAnswer(message: string, userId: string, snapshot: FieldDashboardSnapshot, languageDetected: AssistantTurnResponse["languageDetected"]): Promise<AssistantTurnResponse | null> {
+  const lower = message.toLowerCase();
+  if (!/(kitni door|kitna door|pahunche|dispatch|on the way|arriv|where is my|track|कितनी दूर|कब तक.*(खेत|पहुँच|पहुंच)|भेज दिया|किती दूर|पोहोच|पाठवल)/.test(lower)) return null;
+  const column = languageDetected === "hi-IN" ? 1 : languageDetected === "mr-IN" ? 2 : languageDetected === "hinglish" ? 3 : 0;
+  const say = (...values: [string, string, string, string]) => values[column];
+  const collection = /collect|pickup from|वापसी|परत/.test(lower);
+  const leg = collection ? "collection" : "delivery";
+  const target = /tractor|ट्रैक्टर|ट्रॅक्टर/.test(lower) ? /tractor|ट्रैक्टर|ट्रॅक्टर/i : /pump|पंप/.test(lower) ? /pump|पंप/i : null;
+  const bookings = (snapshot.equipment.bookings ?? []).filter((booking) => !target || target.test(booking.title));
+  let answer = say("I found no matching delivery booking for this farm.", "इस खेत की ऐसी कोई डिलीवरी बुकिंग नहीं मिली।", "या शेतासाठी जुळणारी पोहोच बुकिंग सापडली नाही.", "Is khet ke liye koi matching delivery booking nahi mili.");
+  let href = "/bookings";
+  for (const item of bookings) {
+    const booking = await findParticipantBooking(item.id, userId);
+    if (!booking || String(booking.renterId) !== userId || String(booking.fieldId) !== snapshot.field.id || !availableLegs(booking).includes(leg)) continue;
+    const live = await trackingSnapshot(booking, leg, userId);
+    if (canTrackLeg(booking, leg)) href = `/bookings/${item.id}/track?leg=${leg}`;
+    if (booking.state === "REQUESTED") {
+      answer = `${item.title} · ${say("booking awaiting owner confirmation", "मालिक की पुष्टि बाकी है", "मालकाच्या पुष्टीची प्रतीक्षा", "owner ki confirmation baaki hai")}.`;
+      break;
+    }
+    if (!live.enabled && !booking.tracking?.[leg]) continue;
+    answer = `${item.title} · ${deliveryStatuses[live.status][column]}.`;
+    if (live.remainingKm != null) {
+      const unit = live.distanceKind === "road" ? say("km by road", "किमी सड़क से", "किमी रस्त्याने", "km sadak se")
+        : say("km straight-line", "किमी सीधी दूरी", "किमी सरळ अंतर", "km seedhi doori");
+      answer += ` ${live.remainingKm.toFixed(1)} ${unit}.`;
+    }
+    answer += live.etaMinutes != null
+      ? ` ${say("Estimated arrival in", "पहुँचने का अनुमान", "पोहोचण्याचा अंदाज", "Pahunchne ka andaaza")} ${live.etaMinutes} ${say("minutes", "मिनट", "मिनिटे", "minute")}.`
+      : ` ${say("A live arrival estimate is unavailable.", "पहुँचने का लाइव अनुमान उपलब्ध नहीं है।", "पोहोचण्याचा थेट अंदाज उपलब्ध नाही.", "Live pahunchne ka andaaza uplabdh nahi hai.")}`;
+    break;
+  }
+  return { answer, languageDetected, sourceIds: [], citations: [], followUpQuestion: null, providerMode: "rule_based",
+    action: { id: "OPEN_RENTALS", kind: "navigate", href, label: say("View booking", "बुकिंग देखें", "बुकिंग पाहा", "Booking dekhein") } };
+}
+
 export async function askFarmWiseAssistant(params: {
   message: string;
   preferredLocale?: LocaleCode;
@@ -525,6 +613,10 @@ export async function askFarmWiseAssistant(params: {
 }): Promise<AssistantTurnResponse> {
   const { message, preferredLocale, mode, snapshot, userId, reportId, recentMessages = [] } = params;
   const lang = detectLanguage(message, preferredLocale);
+  if (userId) {
+    const delivery = await deliveryAnswer(message, userId, snapshot, lang);
+    if (delivery) return delivery;
+  }
   const intent = detectIntent(message);
   const geminiKey = process.env.GEMINI_API_KEY?.trim();
 
@@ -538,7 +630,7 @@ export async function askFarmWiseAssistant(params: {
   });
 
   // Safety & deterministic calculations always win first, or when local_summary / no API key
-  if (intent.isDiseaseOrPesticide || intent.isSavingsMath || mode === "local_summary" || !geminiKey) {
+  if (intent.isDiseaseOrPesticide || intent.isSavingsMath || intent.isEquipmentSearch || intent.isPumpSearch || intent.isBookingStatus || mode === "local_summary" || !geminiKey) {
     const baseRule = generateRuleBasedAnswer(message, preferredLocale, snapshot);
     const attachedReport = toolBundle?.soilReport.data;
     if (attachedReport && (reportId || /(soil|report|mitti|माती|मिट्टी|ph|nitrogen|phosphorus|potassium)/i.test(message))) {
