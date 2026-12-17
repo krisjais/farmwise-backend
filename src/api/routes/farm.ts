@@ -13,8 +13,8 @@ import {
   type SoilEvidenceItem,
 } from "../../domain/index.js";
 import {
+  fetchMandiPrices,
   fetchSevenDayWeather,
-  getMandiPrices,
   getVillageByCode,
   lookupSoilGridsPh,
   resolveMaharashtraLocation,
@@ -227,6 +227,20 @@ farmRouter.patch("/fields/:id", requireAuth, async (req, res, next) => {
       res.status(409).json({ error: { code: "VERSION_CONFLICT", requestId: req.requestId, retryable: true, message: "Field was updated elsewhere. Refresh and retry." } });
       return;
     }
+
+    // Invalidate linked financial plans when field area, crop, season, water, or drainage changes
+    if (
+      updates.areaAcres !== undefined ||
+      updates.plannedCrop !== undefined ||
+      updates.season !== undefined ||
+      updates.waterReliability !== undefined ||
+      updates.drainage !== undefined
+    ) {
+      await col("plans").updateMany(
+        { fieldId: String(result._id), ownerId: req.user!.id },
+        { $set: { needsRefresh: true, updatedAt: new Date() } }
+      );
+    }
     res.json({
       field: {
         id: String(result._id),
@@ -282,41 +296,41 @@ farmRouter.post("/fields/:id/preview-edit", requireAuth, async (req, res, next) 
     }
     const rules = (await col("cropRules").find({ status: "approved" }).toArray()) as unknown as CropRule[];
     const evDocs = await col("soilEvidence").find({ fieldId: String(field._id) }).toArray();
-    const soilEvidence: SoilEvidenceItem[] = evDocs.map((e) => ({
-      id: String(e._id),
-      property: e.property,
-      value: e.value,
-      unit: e.unit,
-      depthCm: e.depthCm,
-      sourceKind: e.sourceKind,
-      sourceName: e.sourceName,
-      observedAt: e.observedAt,
-      resolutionM: e.resolutionM,
-      uncertainty: e.uncertainty,
-      confirmedByFarmer: Boolean(e.confirmedByFarmer),
-    }));
+    const soilEvidence: SoilEvidenceItem[] = evDocs
+      .filter((e) => e.sourceKind !== "map_estimate")
+      .map((e) => ({
+        id: String(e._id),
+        property: e.property,
+        value: e.value,
+        unit: e.unit,
+        depthCm: e.depthCm,
+        sourceKind: e.sourceKind,
+        sourceName: e.sourceName,
+        observedAt: e.observedAt,
+        resolutionM: e.resolutionM,
+        uncertainty: e.uncertainty,
+        confirmedByFarmer: Boolean(e.confirmedByFarmer),
+      }));
 
     const village = getVillageByCode(String(field.villageCode));
     const coords = field.privatePoint?.coordinates as [number, number] | undefined;
     const lat = coords ? coords[1] : village?.centroid.lat ?? 19.95;
     const lon = coords ? coords[0] : village?.centroid.lon ?? 75.30;
-    if (!soilEvidence.some((e) => e.property === "ph_water")) {
-      const mapEst = lookupSoilGridsPh(lat, lon);
-      if (mapEst.status === "OK" && mapEst.value !== null) {
-        soilEvidence.push({
-          id: "runtime_soilgrids_est",
-          property: "ph_water",
-          value: mapEst.value,
-          unit: "pH",
-          depthCm: mapEst.depthCm,
-          sourceKind: "map_estimate",
-          sourceName: mapEst.datasetVersion,
-          observedAt: mapEst.retrievedAt.slice(0, 10),
-          resolutionM: mapEst.resolutionM,
-          uncertainty: mapEst.uncertainty,
-          confirmedByFarmer: false,
-        });
-      }
+    const mapEst = lookupSoilGridsPh(lat, lon);
+    if (mapEst.status === "OK" && mapEst.value !== null) {
+      soilEvidence.push({
+        id: "runtime_soilgrids_est",
+        property: "ph_water",
+        value: mapEst.value,
+        unit: "pH",
+        depthCm: mapEst.depthCm,
+        sourceKind: "map_estimate",
+        sourceName: mapEst.datasetVersion,
+        observedAt: mapEst.retrievedAt.slice(0, 10),
+        resolutionM: mapEst.resolutionM,
+        uncertainty: mapEst.uncertainty,
+        confirmedByFarmer: false,
+      });
     }
 
     const baseField: FieldProfileInput = {
@@ -437,10 +451,15 @@ farmRouter.get("/weather", async (req, res) => {
   res.json(forecast);
 });
 
-farmRouter.get("/markets/prices", (req, res) => {
-  const cropId = typeof req.query.cropId === "string" ? req.query.cropId : undefined;
-  const market = typeof req.query.market === "string" ? req.query.market : undefined;
-  res.json(getMandiPrices({ cropId, market }));
+farmRouter.get("/markets/prices", async (req, res, next) => {
+  try {
+    const cropId = typeof req.query.cropId === "string" ? req.query.cropId : undefined;
+    const market = typeof req.query.market === "string" ? req.query.market : undefined;
+    const district = typeof req.query.district === "string" ? req.query.district : undefined;
+    res.json(await fetchMandiPrices({ cropId, market, district }));
+  } catch (err) {
+    next(err);
+  }
 });
 
 farmRouter.get("/catalog/rules", async (_req, res, next) => {

@@ -84,6 +84,7 @@ export const AskAssistantSchema = z.object({
   message: z.string().trim().min(1, "Enter a question for FarmWise AI.").max(500, "Keep questions under 500 characters."),
   language: LocaleSchema.optional(),
   fieldId: z.string().trim().min(1).max(64),
+  reportId: z.string().trim().min(1).max(80).optional(),
   conversationId: z.string().trim().min(1).max(80).optional(),
   dashboardVersion: z.string().trim().max(120).optional(),
   mode: z.enum(["auto", "local_summary"]).default("auto"),

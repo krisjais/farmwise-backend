@@ -34,10 +34,11 @@ describe("SoilGrids & LGD Provider Fixtures (TRD Page 6 & Page 4)", () => {
     assert.equal(res.rawValue, -32768);
   });
 
-  it("disambiguates duplicate village names by parent taluka", () => {
+  it("maps Pimpri Raja accurately to Aurangabad Taluka in Chhatrapati Sambhajinagar", () => {
     const matches = searchVillages("Pimpri Raja");
-    assert.equal(matches.length, 2);
-    assert.notEqual(matches[0].talukaNameEn, matches[1].talukaNameEn);
+    assert.equal(matches.length, 1);
+    assert.equal(matches[0].talukaNameEn, "Aurangabad");
+    assert.equal(matches[0].districtNameEn, "Chhatrapati Sambhajinagar");
   });
 
   it("rejects out-of-region coordinates", () => {
@@ -394,6 +395,9 @@ describe("Weather, Mandi & Production Safety Guards", () => {
         endIso: "2026-12-15T15:00",
         intervalLabel: "2 to 3 pm",
         tempC: 28,
+        feelsLikeC: null,
+        humidityPct: null,
+        windSpeedKmh: null,
         rainProbabilityPct: 20,
         precipitationMm: 0,
         weatherCode: 2,
@@ -404,6 +408,9 @@ describe("Weather, Mandi & Production Safety Guards", () => {
         endIso: "2026-12-15T16:00",
         intervalLabel: "3 to 4 pm",
         tempC: 27,
+        feelsLikeC: null,
+        humidityPct: null,
+        windSpeedKmh: null,
         rainProbabilityPct: 60,
         precipitationMm: 1.2,
         weatherCode: 61,
@@ -683,6 +690,73 @@ describe("Dashboard Snapshot, Privacy Controls & Ask FarmWise AI", () => {
       assert.equal(qDisease.status, 200);
       const diseaseBody = await qDisease.json() as any;
       assert.ok(diseaseBody.turn.text.includes("KVK") || diseaseBody.turn.text.includes("NPSS"));
+    } finally {
+      await db.dropDatabase();
+    }
+  });
+});
+
+describe("Phase 1 Active Farm Context Isolation & Equipment Distance", () => {
+  it("requires authentication when requesting distance-scoped assets or field-scoped plans", async (t) => {
+    const api = await startTestApi(t);
+    const assetsRes = await fetch(`${api}/assets?fieldId=f_meera_1`);
+    assert.equal(assetsRes.status, 401);
+    assert.equal(await readErrorCode(assetsRes), "UNAUTHENTICATED");
+
+    const plansRes = await fetch(`${api}/plans?fieldId=f_meera_1`);
+    assert.equal(plansRes.status, 401);
+  });
+
+  it("isolates plans and rejects cross-user fieldId on /assets when MongoDB is available", {
+    skip: mongoTestUri ? false : "Set FARMWISE_TEST_MONGODB_URI to run the MongoDB integration test.",
+  }, async (t) => {
+    const uri = new URL(mongoTestUri!);
+    uri.pathname = `/farmwise_phase1_${randomUUID().replaceAll("-", "")}`;
+    process.env.APP_MODE = "demo";
+    process.env.MONGODB_DEMO_URI = uri.toString();
+
+    const { connectDb, closeDb } = await import("../db.js");
+    const { seedDatabase } = await import("../seed.js");
+    const { db } = await connectDb();
+    t.after(closeDb);
+
+    try {
+      await seedDatabase();
+      const api = await startTestApi(t);
+      const loginMeera = await fetch(`${api}/auth/demo-login`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ userId: "u_meera" }),
+      });
+      assert.equal(loginMeera.status, 200);
+      const meeraCookie = loginMeera.headers.getSetCookie()[0].split(";")[0];
+
+      // Cross-user fieldId on /assets must be rejected with 404
+      const crossAssetRes = await fetch(`${api}/assets?fieldId=f_kiran_1`, {
+        headers: { Cookie: meeraCookie },
+      });
+      assert.equal(crossAssetRes.status, 404);
+
+      // Owned fieldId returns straight-line distanceKm and demo listing flag
+      const ownedAssetRes = await fetch(`${api}/assets?fieldId=f_meera_1`, {
+        headers: { Cookie: meeraCookie },
+      });
+      assert.equal(ownedAssetRes.status, 200);
+      const ownedBody = (await ownedAssetRes.json()) as {
+        assets: Array<{ distanceKm: number | null; distanceKind: string | null; isDemoListing: boolean }>;
+      };
+      assert.ok(ownedBody.assets.length > 0);
+      assert.equal(ownedBody.assets[0].distanceKind, "straight_line_km");
+      assert.equal(typeof ownedBody.assets[0].distanceKm, "number");
+      assert.equal(ownedBody.assets[0].isDemoListing, true);
+
+      // Field-scoped plans return only plans matching fieldId
+      const nonMatchingPlans = await fetch(`${api}/plans?fieldId=f_nonexistent`, {
+        headers: { Cookie: meeraCookie },
+      });
+      assert.equal(nonMatchingPlans.status, 200);
+      const emptyPlansBody = (await nonMatchingPlans.json()) as { plans: unknown[] };
+      assert.equal(emptyPlansBody.plans.length, 0);
     } finally {
       await db.dropDatabase();
     }

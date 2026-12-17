@@ -6,6 +6,7 @@ export interface CostLine {
   label: string;
   amountPaise: number;
   active: boolean;
+  isActual?: boolean;
   linkedBookingId?: string;
   replacesLineId?: string;
   isFamilyLabourOrLand?: boolean;
@@ -25,13 +26,24 @@ export interface BudgetCalculationResult {
   pricePerQuintalPaise: number;
   revenuePaise: number;
   totalCostPaise: number;
+  actualCostPaise: number;
+  projectedCostPaise: number;
   netPaise: number;
   netPerAcrePaise: number;
+  roiPct: number | null;
   isLoss: boolean;
   breakEvenPerQuintalPaise: number | null;
+  breakEvenQuintals: number | null;
   breakEvenMessage: string;
   activeCostLinesCount: number;
   omittedCostLinesCount: number;
+}
+
+export interface ThreeScenarioComparison {
+  conservative: BudgetCalculationResult;
+  expected: BudgetCalculationResult;
+  optimistic: BudgetCalculationResult;
+  disclaimer: string;
 }
 
 export interface FourScenarioComparison {
@@ -65,8 +77,20 @@ export function calculateBudget(input: BudgetScenarioInput): BudgetCalculationRe
   const omittedLines = input.costLines.filter((l) => !l.active);
 
   const totalCostPaise = activeLines.reduce((sum, line) => sum + line.amountPaise, 0);
+  const actualCostPaise = activeLines
+    .filter((line) => Boolean(line.isActual) || line.category === "equipment_rental")
+    .reduce((sum, line) => sum + line.amountPaise, 0);
+  const projectedCostPaise = totalCostPaise - actualCostPaise;
   const netPaise = revenuePaise - totalCostPaise;
   const netPerAcrePaise = Math.round(netPaise / input.areaAcres);
+  const roiPct = totalCostPaise > 0 ? Number(((netPaise / totalCostPaise) * 100).toFixed(1)) : null;
+
+  const breakEvenQuintals =
+    input.expectedPricePerQuintalPaise > 0
+      ? Number((totalCostPaise / input.expectedPricePerQuintalPaise).toFixed(2))
+      : totalCostPaise === 0
+        ? 0
+        : null;
 
   let breakEvenPerQuintalPaise: number | null = null;
   let breakEvenMessage: string;
@@ -87,13 +111,37 @@ export function calculateBudget(input: BudgetScenarioInput): BudgetCalculationRe
     pricePerQuintalPaise: input.expectedPricePerQuintalPaise,
     revenuePaise,
     totalCostPaise,
+    actualCostPaise,
+    projectedCostPaise,
     netPaise,
     netPerAcrePaise,
+    roiPct,
     isLoss: netPaise < 0,
     breakEvenPerQuintalPaise,
+    breakEvenQuintals,
     breakEvenMessage,
     activeCostLinesCount: activeLines.length,
     omittedCostLinesCount: omittedLines.length,
+  };
+}
+
+export function generateThreeScenarios(input: BudgetScenarioInput): ThreeScenarioComparison {
+  const conservative = calculateBudget({
+    ...input,
+    expectedSaleableQuintals: Number((input.expectedSaleableQuintals * 0.8).toFixed(4)),
+    expectedPricePerQuintalPaise: Math.round(input.expectedPricePerQuintalPaise * 0.85),
+  });
+  const expected = calculateBudget(input);
+  const optimistic = calculateBudget({
+    ...input,
+    expectedSaleableQuintals: Number((input.expectedSaleableQuintals * 1.15).toFixed(4)),
+    expectedPricePerQuintalPaise: Math.round(input.expectedPricePerQuintalPaise * 1.1),
+  });
+  return {
+    conservative,
+    expected,
+    optimistic,
+    disclaimer: "Projected profit is an estimate based on your yield and price assumptions, not a guaranteed outcome.",
   };
 }
 

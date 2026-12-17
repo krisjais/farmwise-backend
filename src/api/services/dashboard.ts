@@ -13,10 +13,12 @@ import {
   type SoilEvidenceItem,
 } from "../../domain/index.js";
 import {
+  fetchMandiPrices,
   fetchSevenDayWeather,
-  getMandiPrices,
+  fetchSoilProfile,
   getVillageByCode,
   lookupSoilGridsPh,
+  normalizeCropId,
   PILOT_VILLAGES,
   type MandiPricesResponse,
   type WeatherForecastResponse,
@@ -30,7 +32,7 @@ export interface SectionMetadata {
   validInterval: string | null;
   retrievedAt: string;
   unit: string;
-  freshness: "live" | "cached" | "sample" | "imported" | "expired" | "unavailable" | "confirmed" | "estimated" | "missing";
+  freshness: "live" | "cached" | "sample" | "imported" | "historical" | "expired" | "unavailable" | "confirmed" | "estimated" | "missing";
   isDemoData: boolean;
   status: "ok" | "partial" | "unavailable";
   errorMessage?: string;
@@ -51,7 +53,12 @@ export interface CropCardSummary {
   cropId: string;
   cropName: { en: string; hi: string; mr: string };
   status: CropEvaluationResult["status"];
+  suitabilityLabel: CropEvaluationResult["suitabilityLabel"];
   confidence: "high" | "medium" | "low";
+  waterRequirement: CropEvaluationResult["waterRequirement"];
+  sowingWindow: string | null;
+  durationDays: string | null;
+  recommendedVariety: string | null;
   primaryReason: string;
   limitingFactor: string | null;
   unansweredQuestion: string | null;
@@ -67,6 +74,8 @@ export interface EquipmentSummaryItem {
   villageCode: string;
   villageName: string;
   sameVillage: boolean;
+  distanceKm: number | null;
+  isDemoListing: boolean;
   unitLabel: string;
   totalPaise: number;
   baseRatePaise: number;
@@ -161,6 +170,17 @@ export interface FieldDashboardSnapshot {
   verifiedFacts: VerifiedFact[];
 }
 
+function haversineKm(lat1: number, lon1: number, lat2: number, lon2: number): number {
+  const toRad = (d: number) => (d * Math.PI) / 180;
+  const R = 6371;
+  const dLat = toRad(lat2 - lat1);
+  const dLon = toRad(lon2 - lon1);
+  const a =
+    Math.sin(dLat / 2) ** 2 +
+    Math.cos(toRad(lat1)) * Math.cos(toRad(lat2)) * Math.sin(dLon / 2) ** 2;
+  return Number((R * 2 * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a))).toFixed(1));
+}
+
 function getNextSevenIsoDates(nowMs: number): string[] {
   const out: string[] = [];
   const base = new Date(nowMs);
@@ -179,18 +199,16 @@ function summarizeCropCard(evalRes: CropEvaluationResult): CropCardSummary {
     evalRes.reasons.find((r) => r.severity === "caution") ??
     evalRes.reasons[0];
 
-  const confidence: CropCardSummary["confidence"] =
-    evalRes.status === "SUITABLE" || evalRes.status === "UNSUITABLE_UNDER_CURRENT_PLAN"
-      ? "high"
-      : evalRes.status === "CONDITIONAL"
-        ? "medium"
-        : "low";
-
   return {
     cropId: evalRes.cropId,
     cropName: evalRes.cropName,
     status: evalRes.status,
-    confidence,
+    suitabilityLabel: evalRes.suitabilityLabel,
+    confidence: evalRes.dataConfidence,
+    waterRequirement: evalRes.waterRequirement,
+    sowingWindow: evalRes.sowingWindow,
+    durationDays: evalRes.durationDays,
+    recommendedVariety: evalRes.recommendedVariety,
     primaryReason: primary?.message ?? evalRes.limitingFactor ?? "Evaluated against approved district rules.",
     limitingFactor: evalRes.limitingFactor,
     unansweredQuestion: evalRes.nextQuestions[0] ?? null,
@@ -236,7 +254,7 @@ function choosePrioritisedNextStep(params: {
       question: params.soilHasCoverage
         ? "Confirm your 250 m soil pH map estimate with a field test"
         : "Soil coverage is unavailable here — add your Soil Health Card pH",
-      reason: "Lab-confirmed pH upgrades crop checks from map estimates to verified suitability.",
+      reason: "A Soil Health Card pH reading confirms soil pH only; complete crop suitability also depends on water reliability, drainage, and nutrients.",
       ctaLabel: "Add a soil test",
       ctaHref: "/farm",
     };
@@ -298,12 +316,13 @@ export async function buildFieldDashboardSnapshot(
 
   const nextDates = getNextSevenIsoDates(nowMs);
 
-  const [weatherRes, soilDocsRes, rulesRes, plansRes, assetsRes, slotsRes] = await Promise.allSettled([
+  const [weatherRes, soilDocsRes, reportsRes, rulesRes, plansRes, assetsRes, slotsRes] = await Promise.allSettled([
     fetchSevenDayWeather(village.centroid.lat, village.centroid.lon, areaLabel, {
       forceRefresh: options?.refreshWeather,
       nowMs,
     }),
     col("soilEvidence").find({ fieldId }).sort({ observedAt: -1 }).toArray(),
+    col("soilReports").find({ ownerId: userId, fieldId, status: "confirmed" }).sort({ testDate: -1 }).limit(1).toArray(),
     col("cropRules").find({ status: "approved" }).toArray(),
     col("plans").find({ ownerId: userId }).sort({ updatedAt: -1 }).toArray(),
     col("assets").find({ moderationState: "published" }).toArray(),
@@ -341,31 +360,29 @@ export async function buildFieldDashboardSnapshot(
     };
   }
 
-  // 2. Soil Evidence Section
+  // 2. Soil Evidence Section (keep lab reports from DB; always compute fresh map estimate from current field coordinates)
   const soilDocs = soilDocsRes.status === "fulfilled" ? soilDocsRes.value : [];
-  const soilEvidenceItems: SoilEvidenceItem[] = soilDocs.map((e) => ({
-    id: String(e._id),
-    property: e.property,
-    value: e.value ?? null,
-    unit: e.unit ?? "pH",
-    depthCm: e.depthCm ?? [0, 15],
-    sourceKind: e.sourceKind ?? "unknown",
-    sourceName: e.sourceName ?? "Soil record",
-    observedAt: e.observedAt ?? "",
-    resolutionM: e.resolutionM,
-    uncertainty: e.uncertainty ?? null,
-    confirmedByFarmer: Boolean(e.confirmedByFarmer),
-  }));
+  const soilEvidenceItems: SoilEvidenceItem[] = soilDocs
+    .filter((e) => e.sourceKind !== "map_estimate")
+    .map((e) => ({
+      id: String(e._id),
+      property: e.property,
+      value: e.value ?? null,
+      unit: e.unit ?? "pH",
+      depthCm: e.depthCm ?? [0, 15],
+      sourceKind: e.sourceKind ?? "unknown",
+      sourceName: e.sourceName ?? "Soil record",
+      observedAt: e.observedAt ?? "",
+      resolutionM: e.resolutionM,
+      uncertainty: e.uncertainty ?? null,
+      confirmedByFarmer: Boolean(e.confirmedByFarmer),
+    }));
 
   const confirmedReading =
     soilEvidenceItems.find((e) => e.property === "ph_water" && e.sourceKind === "field_report" && e.confirmedByFarmer) ?? null;
 
-  const mapEstimate = lookupSoilGridsPh(soilLat, soilLon);
-  if (
-    !confirmedReading &&
-    mapEstimate.status === "OK" &&
-    !soilEvidenceItems.some((e) => e.property === "ph_water" && e.sourceKind === "map_estimate")
-  ) {
+  const mapEstimate = await fetchSoilProfile(soilLat, soilLon);
+  if (mapEstimate.status === "OK" && mapEstimate.value !== null) {
     soilEvidenceItems.push({
       id: "runtime_soilgrids_est",
       property: "ph_water",
@@ -456,8 +473,9 @@ export async function buildFieldDashboardSnapshot(
     };
   }
 
-  const mandi = getMandiPrices({
-    cropId: fieldPlan ? String(fieldPlan.cropId) : undefined,
+  const activeCropId = normalizeCropId(plannedCrop) ?? (fieldPlan ? normalizeCropId(String(fieldPlan.cropId)) : undefined);
+  const mandi = await fetchMandiPrices({
+    cropId: activeCropId,
     district: village.districtNameEn,
   });
 
@@ -491,6 +509,8 @@ export async function buildFieldDashboardSnapshot(
       const quotes = (a.comparableQuotes ?? []) as BenchmarkQuote[];
       const eligibility = evaluateRentalEligibility(charges, quotes);
       const reservedDates = slotsByAsset.get(String(a._id)) ?? [];
+      const assetCoords = a.publicLocation?.coordinates as [number, number] | undefined;
+      const distanceKm = assetCoords ? haversineKm(soilLat, soilLon, assetCoords[1], assetCoords[0]) : null;
       return {
         id: String(a._id),
         title: String(a.title),
@@ -498,6 +518,8 @@ export async function buildFieldDashboardSnapshot(
         villageCode: String(a.villageCode),
         villageName: String(a.villageName),
         sameVillage: String(a.villageCode) === village.villageCode,
+        distanceKm,
+        isDemoListing: isDemoEnvironment || String(a.ownerId ?? "").startsWith("u_"),
         unitLabel: charges.unitLabel ?? "day",
         totalPaise: eligibility.totalPaise,
         baseRatePaise: charges.baseRatePaise,
@@ -557,7 +579,7 @@ export async function buildFieldDashboardSnapshot(
       label: "Current weather & rain window",
       category: "weather",
       evidenceKind: "forecast",
-      summary: `Area: ${weatherData.areaLabel}. Current temp: ${weatherData.current.tempC !== null ? `${weatherData.current.tempC}°C` : "Unknown"} (${weatherData.current.conditionLabel}). ${weatherData.peakRainWindow.summaryText} Today's total rainfall forecast: ${weatherData.rows[0]?.precipitationMm !== null && weatherData.rows[0]?.precipitationMm !== undefined ? `${weatherData.rows[0].precipitationMm} mm` : "Unknown"}. Warning status: ${weatherData.warning.active ? weatherData.warning.title : "None active"}. Note: ${weatherData.limitationNote}`,
+      summary: `Area: ${weatherData.areaLabel}. Current temp: ${weatherData.current.tempC !== null ? `${weatherData.current.tempC}°C` : "Unknown"} (${weatherData.current.conditionLabel}). ${weatherData.peakRainWindow.summaryText} Today's total rainfall forecast: ${weatherData.rows[0]?.precipitationMm !== null && weatherData.rows[0]?.precipitationMm !== undefined ? `${weatherData.rows[0].precipitationMm} mm` : "Unknown"}. Warning status: ${weatherData.warning.active ? weatherData.warning.title : weatherData.warning.confirmedClear ? "None active (confirmed)" : "Warning feed unavailable"}. Note: ${weatherData.limitationNote}`,
       sourceName: weatherData.source,
       observedAt: weatherData.forecastTime,
       validInterval: weatherData.validInterval,
@@ -607,6 +629,24 @@ export async function buildFieldDashboardSnapshot(
       sourceName: "ISRIC SoilGrids 2.0",
       observedAt: null,
       validInterval: null,
+    });
+  }
+
+  const latestReport = reportsRes.status === "fulfilled" ? reportsRes.value[0] ?? null : null;
+  if (latestReport) {
+    const presentReadings = (latestReport.readings ?? [])
+      .filter((r: any) => r.value !== null)
+      .map((r: any) => `${r.label}: ${r.value} ${r.unit} (${r.labClassification})`)
+      .join(", ");
+    verifiedFacts.push({
+      sourceId: "soil_report_confirmed",
+      label: `Confirmed Soil Report (${latestReport.labName ?? "Lab"})`,
+      category: "soil",
+      evidenceKind: "field_test",
+      summary: `Confirmed Soil Health Card / lab report dated ${latestReport.testDate ?? "unknown"} from ${latestReport.labName ?? "Lab"} for ${fieldDoc.name}: ${presentReadings || "no readings"}.${latestReport.fertilizerGuidance ? ` Lab guidance: ${latestReport.fertilizerGuidance}` : ""}`,
+      sourceName: String(latestReport.labName ?? "Soil Report"),
+      observedAt: String(latestReport.testDate ?? ""),
+      validInterval: "Confirmed lab report",
     });
   }
 
@@ -756,7 +796,7 @@ export async function buildGeneralDashboardSnapshot(villageCode?: string) {
   ]);
 
   const weather = weatherRes.status === "fulfilled" ? weatherRes.value : null;
-  const mandi = getMandiPrices({ district: village.districtNameEn });
+  const mandi = await fetchMandiPrices({ district: village.districtNameEn });
   const rules = (rulesRes.status === "fulfilled" ? rulesRes.value : []) as unknown as CropRule[];
 
   const assets = (assetsRes.status === "fulfilled" ? assetsRes.value : []).map((a) => {

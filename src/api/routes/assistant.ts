@@ -132,7 +132,7 @@ assistantRouter.post("/assistant/ask", requireAuth, async (req, res, next) => {
       return;
     }
 
-    const { message, language, fieldId, conversationId, dashboardVersion, mode } = parsed.data;
+    const { message, language, fieldId, reportId, conversationId, dashboardVersion, mode } = parsed.data;
 
     // 1. Verify field ownership
     const field = await col("fields").findOne({ _id: fieldId as any });
@@ -141,6 +141,17 @@ assistantRouter.post("/assistant/ask", requireAuth, async (req, res, next) => {
         error: { code: "NOT_FOUND", requestId: req.requestId, retryable: false, message: "Field not found." },
       });
       return;
+    }
+
+    // 1b. Verify report ownership if reportId is attached
+    if (reportId) {
+      const reportDoc = await col("soilReports").findOne({ _id: reportId as any, ownerId: req.user!.id, fieldId });
+      if (!reportDoc) {
+        res.status(404).json({
+          error: { code: "REPORT_NOT_FOUND", requestId: req.requestId, retryable: false, message: "Soil report not found for this field." },
+        });
+        return;
+      }
     }
 
     // 2. Verify conversation ownership & matching fieldId if conversationId supplied
@@ -160,8 +171,9 @@ assistantRouter.post("/assistant/ask", requireAuth, async (req, res, next) => {
       }
     }
 
-    // 3. Build current verified dashboard snapshot (auto-refresh if weather expired)
-    let snapshot = await buildFieldDashboardSnapshot(req.user!.id, field, { refreshWeather: false });
+    // 3. Build current verified dashboard snapshot (always fetch fresh weather for weather questions or expired cache)
+    const isWeatherQuestion = /(baarish|barish|rain|weather|mausam|havaman|forecast|temp|पाऊस|हवामान|बारिश|मौसम)/i.test(message);
+    let snapshot = await buildFieldDashboardSnapshot(req.user!.id, field, { refreshWeather: isWeatherQuestion });
     if (snapshot.weather.data?.expired) {
       snapshot = await buildFieldDashboardSnapshot(req.user!.id, field, { refreshWeather: true });
     }
@@ -181,6 +193,8 @@ assistantRouter.post("/assistant/ask", requireAuth, async (req, res, next) => {
         preferredLocale: language ?? req.user!.locale,
         mode,
         snapshot,
+        userId: req.user!.id,
+        reportId: reportId ?? null,
         recentMessages: recentForPrompt,
       });
     } catch {
@@ -207,6 +221,8 @@ assistantRouter.post("/assistant/ask", requireAuth, async (req, res, next) => {
       id: `msg_${crypto.randomBytes(5).toString("hex")}`,
       role: "user" as const,
       text: message,
+      fieldName: snapshot.field.name,
+      villageName: snapshot.field.villageName,
       createdAt: now.toISOString(),
     };
     const assistantTurn = {
@@ -217,6 +233,8 @@ assistantRouter.post("/assistant/ask", requireAuth, async (req, res, next) => {
       followUpQuestion: result.followUpQuestion,
       action: result.action,
       providerMode: result.providerMode,
+      fieldName: snapshot.field.name,
+      villageName: snapshot.field.villageName,
       createdAt: new Date(now.getTime() + 1).toISOString(),
     };
 

@@ -4,6 +4,9 @@ export interface DailyForecastRow {
   tempMinC: number | null;
   precipitationMm: number | null;
   rainProbabilityMaxPct: number | null;
+  sunrise: string | null;
+  sunset: string | null;
+  et0Mm: number | null;
 }
 
 export interface HourlyForecastRow {
@@ -11,6 +14,9 @@ export interface HourlyForecastRow {
   endIso: string;
   intervalLabel: string;
   tempC: number | null;
+  feelsLikeC: number | null;
+  humidityPct: number | null;
+  windSpeedKmh: number | null;
   rainProbabilityPct: number | null;
   precipitationMm: number | null;
   weatherCode: number | null;
@@ -27,8 +33,9 @@ export interface PeakRainWindow {
 
 export interface WeatherWarning {
   active: boolean;
+  confirmedClear: boolean;
   title: string | null;
-  severity: "none" | "advisory" | "watch" | "warning";
+  severity: "none" | "advisory" | "watch" | "warning" | "unavailable";
   source: string;
   validUntil: string | null;
   note: string;
@@ -53,8 +60,12 @@ export interface WeatherForecastResponse {
   unit: string;
   attribution: string;
   limitationNote: string;
+  unavailableMessage?: string;
   current: {
     tempC: number | null;
+    feelsLikeC: number | null;
+    humidityPct: number | null;
+    windSpeedKmh: number | null;
     weatherCode: number | null;
     conditionLabel: string;
     observedAt: string | null;
@@ -99,7 +110,6 @@ function formatHour12(hour24: number): { num: number; meridiem: "am" | "pm" } {
 }
 
 export function formatHourInterval(startIso: string): { endIso: string; intervalLabel: string } {
-  // Open-Meteo Asia/Kolkata timestamps look like "2026-12-15T15:00"
   const match = startIso.match(/^(\d{4}-\d{2}-\d{2})T(\d{2}):(\d{2})/);
   if (!match) {
     return { endIso: startIso, intervalLabel: startIso };
@@ -181,13 +191,14 @@ function defaultWarning(): WeatherWarning {
   const hasImd = Boolean(process.env.IMD_CREDENTIAL_REF);
   return {
     active: false,
+    confirmedClear: hasImd,
     title: null,
-    severity: "none",
-    source: hasImd ? "IMD District Advisory" : "Authorised IMD feed not configured",
+    severity: hasImd ? "none" : "unavailable",
+    source: hasImd ? "IMD District Advisory" : "IMD warning feed not connected",
     validUntil: null,
     note: hasImd
-      ? "No active district weather warning at this time."
-      : "No authorised IMD district warning feed is connected in this environment.",
+      ? "No active district weather warning confirmed by IMD."
+      : "Weather alert status is unavailable because no IMD warning feed is connected.",
   };
 }
 
@@ -197,7 +208,6 @@ export async function fetchSevenDayWeather(
   areaLabel: string,
   options?: { enableLive?: boolean; forceRefresh?: boolean; nowMs?: number }
 ): Promise<WeatherForecastResponse> {
-  // Round to ~1.1 km grid so weather cache never keys on exact field coordinates
   const key = `${lat.toFixed(2)},${lon.toFixed(2)}`;
   const nowMs = options?.nowMs ?? Date.now();
   const cached = weatherCache.get(key);
@@ -211,28 +221,38 @@ export async function fetchSevenDayWeather(
     };
   }
 
-  const enableLive = options?.enableLive ?? process.env.ENABLE_LIVE_WEATHER === "true";
-  const isDemoMode = (process.env.APP_MODE ?? "demo") === "demo";
+  // Enable live Open-Meteo by default unless explicitly disabled via ENABLE_LIVE_WEATHER=false
+  const enableLive = options?.enableLive ?? process.env.ENABLE_LIVE_WEATHER !== "false";
 
   if (enableLive) {
     try {
       const controller = new AbortController();
-      const timeout = setTimeout(() => controller.abort(), 4500);
+      const timeout = setTimeout(() => controller.abort(), 5000);
       const url =
         `https://api.open-meteo.com/v1/forecast?latitude=${lat.toFixed(2)}&longitude=${lon.toFixed(2)}` +
         `&timezone=Asia%2FKolkata&forecast_days=7` +
-        `&current=temperature_2m,weather_code` +
-        `&hourly=precipitation_probability,precipitation,temperature_2m,weather_code` +
-        `&daily=temperature_2m_max,temperature_2m_min,precipitation_sum,precipitation_probability_max`;
+        `&current=temperature_2m,apparent_temperature,relative_humidity_2m,wind_speed_10m,weather_code` +
+        `&hourly=precipitation_probability,precipitation,temperature_2m,apparent_temperature,relative_humidity_2m,wind_speed_10m,weather_code` +
+        `&daily=temperature_2m_max,temperature_2m_min,precipitation_sum,precipitation_probability_max,sunrise,sunset,et0_fao_evapotranspiration`;
       const res = await fetch(url, { signal: controller.signal });
       clearTimeout(timeout);
 
       if (res.ok) {
         const json = (await res.json()) as {
-          current?: { time?: string; temperature_2m?: number | null; weather_code?: number | null };
+          current?: {
+            time?: string;
+            temperature_2m?: number | null;
+            apparent_temperature?: number | null;
+            relative_humidity_2m?: number | null;
+            wind_speed_10m?: number | null;
+            weather_code?: number | null;
+          };
           hourly?: {
             time?: string[];
             temperature_2m?: Array<number | null>;
+            apparent_temperature?: Array<number | null>;
+            relative_humidity_2m?: Array<number | null>;
+            wind_speed_10m?: Array<number | null>;
             precipitation_probability?: Array<number | null>;
             precipitation?: Array<number | null>;
             weather_code?: Array<number | null>;
@@ -243,6 +263,9 @@ export async function fetchSevenDayWeather(
             temperature_2m_min?: Array<number | null>;
             precipitation_sum?: Array<number | null>;
             precipitation_probability_max?: Array<number | null>;
+            sunrise?: Array<string | null>;
+            sunset?: Array<string | null>;
+            et0_fao_evapotranspiration?: Array<number | null>;
           };
         };
 
@@ -251,6 +274,9 @@ export async function fetchSevenDayWeather(
         const minT = json.daily?.temperature_2m_min ?? [];
         const rain = json.daily?.precipitation_sum ?? [];
         const probMax = json.daily?.precipitation_probability_max ?? [];
+        const sunrise = json.daily?.sunrise ?? [];
+        const sunset = json.daily?.sunset ?? [];
+        const et0 = json.daily?.et0_fao_evapotranspiration ?? [];
 
         if (times.length > 0 && times.length === maxT.length && times.length === minT.length) {
           const rows: DailyForecastRow[] = times.map((date, idx) => ({
@@ -259,10 +285,16 @@ export async function fetchSevenDayWeather(
             tempMinC: minT[idx] ?? null,
             precipitationMm: rain[idx] ?? null,
             rainProbabilityMaxPct: probMax[idx] ?? null,
+            sunrise: sunrise[idx] ?? null,
+            sunset: sunset[idx] ?? null,
+            et0Mm: et0[idx] ?? null,
           }));
 
           const hTimes = json.hourly?.time ?? [];
           const hTemp = json.hourly?.temperature_2m ?? [];
+          const hFeels = json.hourly?.apparent_temperature ?? [];
+          const hHum = json.hourly?.relative_humidity_2m ?? [];
+          const hWind = json.hourly?.wind_speed_10m ?? [];
           const hProb = json.hourly?.precipitation_probability ?? [];
           const hRain = json.hourly?.precipitation ?? [];
           const hCode = json.hourly?.weather_code ?? [];
@@ -280,6 +312,9 @@ export async function fetchSevenDayWeather(
               endIso,
               intervalLabel,
               tempC: hTemp[idx] ?? null,
+              feelsLikeC: hFeels[idx] ?? null,
+              humidityPct: hHum[idx] ?? null,
+              windSpeedKmh: hWind[idx] ?? null,
               rainProbabilityPct: hProb[idx] ?? null,
               precipitationMm: hRain[idx] ?? null,
               weatherCode: code,
@@ -309,11 +344,14 @@ export async function fetchSevenDayWeather(
             validInterval,
             retrievedAt,
             validUntil,
-            unit: "°C, %, mm",
+            unit: "°C, %, mm, km/h",
             attribution: "Weather forecast by Open-Meteo.com (Asia/Kolkata)",
             limitationNote: "A 7-day forecast cannot establish season-long water availability.",
             current: {
               tempC: json.current?.temperature_2m ?? hourly[0]?.tempC ?? null,
+              feelsLikeC: json.current?.apparent_temperature ?? hourly[0]?.feelsLikeC ?? null,
+              humidityPct: json.current?.relative_humidity_2m ?? hourly[0]?.humidityPct ?? null,
+              windSpeedKmh: json.current?.wind_speed_10m ?? hourly[0]?.windSpeedKmh ?? null,
               weatherCode: json.current?.weather_code ?? hourly[0]?.weatherCode ?? null,
               conditionLabel: wmoWeatherLabel(json.current?.weather_code ?? hourly[0]?.weatherCode),
               observedAt: json.current?.time ?? null,
@@ -328,10 +366,11 @@ export async function fetchSevenDayWeather(
         }
       }
     } catch {
-      // Fall through to cached / unavailable / demo sample
+      // Fall through to cached or unavailable
     }
   }
 
+  // Return cached data if within 6-hour validity window
   if (cached && nowMs - cached.cachedAtMs < MAX_STALE_MS) {
     const expired = nowMs > Date.parse(cached.data.validUntil);
     return {
@@ -342,117 +381,44 @@ export async function fetchSevenDayWeather(
     };
   }
 
+  // Never silently replace unavailable live weather with demo data
   const retrievedAt = new Date(nowMs).toISOString();
-
-  if (!isDemoMode) {
-    return {
-      provider: "Open-Meteo",
-      source: "Open-Meteo forecast (unavailable)",
-      areaLabel,
-      timezone: "Asia/Kolkata",
-      sourceStatus: "unavailable",
-      freshness: "unavailable",
-      expired: true,
-      isDemoData: false,
-      observedAt: null,
-      forecastTime: null,
-      validInterval: null,
-      retrievedAt,
-      validUntil: retrievedAt,
-      unit: "°C, %, mm",
-      attribution: "Weather forecast by Open-Meteo.com (unavailable)",
-      limitationNote: "Live weather data could not be loaded. A short forecast cannot establish season-long water availability.",
-      current: {
-        tempC: null,
-        weatherCode: null,
-        conditionLabel: "Unavailable",
-        observedAt: null,
-      },
-      peakRainWindow: {
-        probabilityPct: null,
-        startIso: null,
-        endIso: null,
-        intervalLabel: null,
-        summaryText: "Hourly rain forecast is currently unavailable.",
-      },
-      warning: defaultWarning(),
-      hourly: [],
-      rows: [],
-    };
-  }
-
-  // Demo mode only: clearly flagged sample forecast profile
-  const today = new Date(nowMs);
-  const sampleRows: DailyForecastRow[] = Array.from({ length: 7 }, (_, i) => {
-    const d = new Date(today);
-    d.setUTCDate(d.getUTCDate() + i);
-    return {
-      date: d.toISOString().slice(0, 10),
-      tempMaxC: 30 + (i % 3),
-      tempMinC: 18 + (i % 2),
-      precipitationMm: i === 0 ? 1.8 : i === 2 ? 4.2 : 0.0,
-      rainProbabilityMaxPct: i === 0 ? 60 : i === 2 ? 70 : 10,
-    };
-  });
-
-  const baseDateStr = getCurrentKolkataHourIso(nowMs).slice(0, 10);
-  const sampleHourly: HourlyForecastRow[] = Array.from({ length: 12 }, (_, idx) => {
-    const hour = (10 + idx) % 24;
-    const dStr =
-      10 + idx >= 24
-        ? (() => {
-            const d = new Date(`${baseDateStr}T00:00:00Z`);
-            d.setUTCDate(d.getUTCDate() + 1);
-            return d.toISOString().slice(0, 10);
-          })()
-        : baseDateStr;
-    const timeIso = `${dStr}T${String(hour).padStart(2, "0")}:00`;
-    const { endIso, intervalLabel } = formatHourInterval(timeIso);
-    const prob = hour === 15 ? 60 : hour === 16 ? 45 : hour >= 13 && hour <= 17 ? 30 : 10;
-    const rainMm = hour === 15 ? 1.2 : hour === 16 ? 0.6 : 0.0;
-    const temp = hour <= 15 ? 26 + Math.min(4, Math.max(0, hour - 10)) : 28 - Math.min(5, hour - 15);
-    const code = prob >= 50 ? 61 : prob >= 25 ? 2 : 1;
-    return {
-      timeIso,
-      endIso,
-      intervalLabel,
-      tempC: temp,
-      rainProbabilityPct: prob,
-      precipitationMm: rainMm,
-      weatherCode: code,
-      conditionLabel: wmoWeatherLabel(code),
-    };
-  });
-
-  const peakRainWindow = computePeakRainWindow(sampleHourly);
-  const validUntil = new Date(nowMs + MAX_STALE_MS).toISOString();
-
   return {
-    provider: "Open-Meteo (Demo Sample)",
-    source: "Demo sample weather profile",
+    provider: "Open-Meteo",
+    source: "Open-Meteo forecast (unavailable)",
     areaLabel,
     timezone: "Asia/Kolkata",
-    sourceStatus: "sample",
-    freshness: "sample",
-    expired: false,
-    isDemoData: true,
-    observedAt: sampleHourly[0]?.timeIso ?? retrievedAt,
-    forecastTime: sampleHourly[0]?.timeIso ?? retrievedAt,
-    validInterval: `${sampleHourly[0].timeIso} to ${sampleHourly[sampleHourly.length - 1].endIso} IST`,
+    sourceStatus: "unavailable",
+    freshness: "unavailable",
+    expired: true,
+    isDemoData: false,
+    observedAt: null,
+    forecastTime: null,
+    validInterval: null,
     retrievedAt,
-    validUntil,
-    unit: "°C, %, mm",
-    attribution: "Demo weather profile (offline/demo environment only)",
-    limitationNote: "Demo sample shown while live forecast is offline. A short forecast cannot establish season-long water availability.",
+    validUntil: retrievedAt,
+    unit: "°C, %, mm, km/h",
+    attribution: "Weather forecast by Open-Meteo.com (unavailable)",
+    limitationNote: "A 7-day forecast cannot establish season-long water availability.",
+    unavailableMessage: "Live weather is currently unavailable. Please try again later.",
     current: {
-      tempC: 28,
-      weatherCode: 2,
-      conditionLabel: "Partly cloudy",
-      observedAt: sampleHourly[0]?.timeIso ?? retrievedAt,
+      tempC: null,
+      feelsLikeC: null,
+      humidityPct: null,
+      windSpeedKmh: null,
+      weatherCode: null,
+      conditionLabel: "Unavailable",
+      observedAt: null,
     },
-    peakRainWindow,
+    peakRainWindow: {
+      probabilityPct: null,
+      startIso: null,
+      endIso: null,
+      intervalLabel: null,
+      summaryText: "Live weather is currently unavailable. Please try again later.",
+    },
     warning: defaultWarning(),
-    hourly: sampleHourly,
-    rows: sampleRows,
+    hourly: [],
+    rows: [],
   };
 }

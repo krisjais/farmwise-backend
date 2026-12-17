@@ -18,11 +18,52 @@ import { requireAuth, requireRole } from "../middleware/auth.js";
 
 export const rentalsRouter = Router();
 
-// Public search for eligible rental equipment
+function haversineKm(lat1: number, lon1: number, lat2: number, lon2: number): number {
+  const toRad = (deg: number) => (deg * Math.PI) / 180;
+  const R = 6371;
+  const dLat = toRad(lat2 - lat1);
+  const dLon = toRad(lon2 - lon1);
+  const a =
+    Math.sin(dLat / 2) * Math.sin(dLat / 2) +
+    Math.cos(toRad(lat1)) * Math.cos(toRad(lat2)) * Math.sin(dLon / 2) * Math.sin(dLon / 2);
+  const c = 2 * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a));
+  return Math.round(R * c * 10) / 10;
+}
+
+// Public search for eligible rental equipment (accepts optional fieldId for distance calculation)
 rentalsRouter.get("/assets", async (req, res, next) => {
   try {
     const category = typeof req.query.category === "string" ? req.query.category : undefined;
     const includeHeld = req.query.includeHeld === "true" && Boolean(req.user);
+    const fieldId = typeof req.query.fieldId === "string" ? req.query.fieldId.trim() : "";
+    const maxDistanceRaw = typeof req.query.maxDistanceKm === "string" ? Number(req.query.maxDistanceKm) : NaN;
+    const maxDistanceKm = Number.isFinite(maxDistanceRaw) && maxDistanceRaw > 0 ? maxDistanceRaw : null;
+    const sortBy = typeof req.query.sortBy === "string" ? req.query.sortBy : "";
+
+    let refLat: number | null = null;
+    let refLon: number | null = null;
+    let refFieldName: string | null = null;
+
+    if (fieldId) {
+      if (!req.user) {
+        res.status(401).json({
+          error: { code: "UNAUTHENTICATED", requestId: req.requestId, retryable: false, message: "Sign in to compute distance from your active farm." },
+        });
+        return;
+      }
+      const field = await col("fields").findOne({ _id: fieldId as any, ownerId: req.user.id });
+      if (!field) {
+        res.status(404).json({
+          error: { code: "NOT_FOUND", requestId: req.requestId, retryable: false, message: "Selected farm was not found." },
+        });
+        return;
+      }
+      const village = getVillageByCode(String(field.villageCode));
+      const pinCoords = field.privatePoint?.coordinates as [number, number] | undefined;
+      refLat = pinCoords ? pinCoords[1] : village?.centroid.lat ?? null;
+      refLon = pinCoords ? pinCoords[0] : village?.centroid.lon ?? null;
+      refFieldName = String(field.name ?? village?.nameEn ?? "");
+    }
 
     const filter: Record<string, unknown> = includeHeld
       ? { $or: [{ moderationState: "published" }, { ownerId: req.user?.id }] }
@@ -33,10 +74,20 @@ rentalsRouter.get("/assets", async (req, res, next) => {
     }
 
     const docs = await col("assets").find(filter).toArray();
-    const assets = docs.map((a) => {
+    let assets = docs.map((a) => {
       const charges = a.charges as RentalChargeBreakdown;
       const quotes = (a.comparableQuotes ?? []) as BenchmarkQuote[];
       const eligibility = evaluateRentalEligibility(charges, quotes);
+      const assetCoords = a.publicLocation?.coordinates as [number, number] | undefined;
+      const distanceKm =
+        refLat !== null && refLon !== null && assetCoords
+          ? haversineKm(refLat, refLon, assetCoords[1], assetCoords[0])
+          : null;
+      const isDemoListing =
+        Boolean(a.isDemoListing) ||
+        a.ownerId === "u_suresh" ||
+        a.ownerId === "u_kiran" ||
+        String(a._id).startsWith("asset_demo_");
 
       return {
         id: String(a._id),
@@ -50,6 +101,9 @@ rentalsRouter.get("/assets", async (req, res, next) => {
         photoUrl: a.photoUrl,
         moderationState: a.moderationState,
         termsVersion: a.termsVersion,
+        distanceKm,
+        distanceKind: distanceKm !== null ? ("straight_line_km" as const) : null,
+        isDemoListing,
         charges,
         eligibility: {
           ...eligibility,
@@ -58,7 +112,22 @@ rentalsRouter.get("/assets", async (req, res, next) => {
       };
     });
 
-    res.json({ assets });
+    if (maxDistanceKm !== null && refLat !== null) {
+      assets = assets.filter((a) => a.distanceKm !== null && a.distanceKm <= maxDistanceKm);
+    }
+
+    if (sortBy === "distance" || (!sortBy && refLat !== null)) {
+      assets.sort((a, b) => (a.distanceKm ?? Number.MAX_SAFE_INTEGER) - (b.distanceKm ?? Number.MAX_SAFE_INTEGER));
+    } else if (sortBy === "price") {
+      assets.sort((a, b) => a.eligibility.totalPaise - b.eligibility.totalPaise);
+    } else if (sortBy === "savings") {
+      assets.sort((a, b) => b.eligibility.savingPct - a.eligibility.savingPct);
+    }
+
+    res.json({
+      assets,
+      referenceField: fieldId ? { id: fieldId, name: refFieldName, distanceKind: "straight_line_km" } : null,
+    });
   } catch (err) {
     next(err);
   }

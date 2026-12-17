@@ -54,6 +54,9 @@ export interface CropRule {
   sourceAttribution: string;
   reviewedBy: string;
   validUntil: string;
+  sowingWindow?: string;
+  durationDays?: string;
+  recommendedVariety?: string;
   careGuidance: {
     fertilizerNote: string;
     pestReferral: string;
@@ -68,12 +71,25 @@ export interface CropEvaluationReason {
   evidenceSource?: string;
 }
 
+export type ScientificSuitabilityLabel =
+  | "Highly suitable"
+  | "Suitable"
+  | "Conditionally suitable"
+  | "Unsuitable"
+  | "Insufficient data";
+
 export interface CropEvaluationResult {
   cropId: string;
   cropName: { en: string; hi: string; mr: string };
   ruleKey: string | null;
   ruleVersion: string | null;
   status: CropDecisionStatus;
+  suitabilityLabel: ScientificSuitabilityLabel;
+  dataConfidence: "high" | "medium" | "low";
+  waterRequirement: "high" | "medium" | "low" | null;
+  sowingWindow: string | null;
+  durationDays: string | null;
+  recommendedVariety: string | null;
   limitingFactor: string | null;
   reasons: CropEvaluationReason[];
   missingInputs: string[];
@@ -126,6 +142,12 @@ export function evaluateCropForField(
       ruleKey: null,
       ruleVersion: null,
       status: "OUT_OF_SCOPE",
+      suitabilityLabel: "Insufficient data",
+      dataConfidence: "low",
+      waterRequirement: null,
+      sowingWindow: null,
+      durationDays: null,
+      recommendedVariety: null,
       limitingFactor: "No approved rule for this district and season",
       reasons: [
         {
@@ -306,12 +328,40 @@ export function evaluateCropForField(
     status = "SUITABLE";
   }
 
+  const isLabPh = Boolean(phEvidence && phEvidence.sourceKind === "field_report" && phEvidence.confirmedByFarmer);
+  const allCoreKnown = field.waterReliability !== "unknown" && field.drainage !== "unknown" && Boolean(phEvidence && phEvidence.value !== null);
+
+  const suitabilityLabel: ScientificSuitabilityLabel =
+    status === "UNSUITABLE_UNDER_CURRENT_PLAN"
+      ? "Unsuitable"
+      : status === "NEEDS_INFO"
+        ? "Insufficient data"
+        : status === "CONDITIONAL"
+          ? "Conditionally suitable"
+          : isLabPh && allCoreKnown
+            ? "Highly suitable"
+            : "Suitable";
+
+  // Separate data confidence indicator: lab pH alone never marks crop suitability high-confidence if water/drainage is missing
+  const dataConfidence: "high" | "medium" | "low" =
+    !allCoreKnown || status === "NEEDS_INFO"
+      ? "low"
+      : isLabPh
+        ? "high"
+        : "medium";
+
   return {
     cropId: matchingRule.cropId,
     cropName: matchingRule.cropName,
     ruleKey: matchingRule.ruleKey,
     ruleVersion: matchingRule.version,
     status,
+    suitabilityLabel,
+    dataConfidence,
+    waterRequirement: matchingRule.waterRequirement,
+    sowingWindow: matchingRule.sowingWindow ?? (matchingRule.season === "kharif" ? "June–July" : matchingRule.season === "rabi" ? "Oct–Nov" : "Feb–Mar"),
+    durationDays: matchingRule.durationDays ?? (matchingRule.cropId === "rice" ? "120–135 days" : matchingRule.cropId === "onion" ? "100–120 days" : "95–105 days"),
+    recommendedVariety: matchingRule.recommendedVariety ?? (matchingRule.cropId === "rice" ? "Indrayani / Phule Samruddhi" : matchingRule.cropId === "onion" ? "Bhima Super / N-53" : "JS-335 / MAUS-71"),
     limitingFactor,
     reasons,
     missingInputs,

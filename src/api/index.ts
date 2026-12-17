@@ -10,6 +10,7 @@ import { authRouter } from "./routes/auth.js";
 import { farmRouter } from "./routes/farm.js";
 import { plansRouter } from "./routes/plans.js";
 import { rentalsRouter } from "./routes/rentals.js";
+import { reportsRouter } from "./routes/reports.js";
 import { reviewRouter } from "./routes/review.js";
 
 const ERROR_WINDOW_SECONDS = 300;
@@ -47,6 +48,7 @@ export function createApp() {
     });
     next();
   });
+  app.use("/api/v1/reports", express.json({ limit: "8mb" }));
   app.use(express.json({ limit: "1mb" }));
   app.use(cookieParser());
   app.use(requestIdMiddleware);
@@ -73,6 +75,7 @@ export function createApp() {
   app.use("/api/v1", farmRouter);
   app.use("/api/v1", plansRouter);
   app.use("/api/v1", rentalsRouter);
+  app.use("/api/v1", reportsRouter);
   app.use("/api/v1", reviewRouter);
   app.use("/api/v1", assistantRouter);
 

@@ -13,7 +13,12 @@ export const plansRouter = Router();
 
 plansRouter.get("/plans", requireAuth, async (req, res, next) => {
   try {
-    const docs = await col("plans").find({ ownerId: req.user!.id }).sort({ updatedAt: -1 }).toArray();
+    const fieldId = typeof req.query.fieldId === "string" ? req.query.fieldId.trim() : "";
+    const filter: Record<string, unknown> = { ownerId: req.user!.id };
+    if (fieldId) {
+      filter.fieldId = fieldId;
+    }
+    const docs = await col("plans").find(filter).sort({ updatedAt: -1 }).toArray();
     const plans = docs.map((p) => {
       const scenarios = generateFourScenarios({
         areaAcres: Number(p.areaAcres),
@@ -119,6 +124,7 @@ plansRouter.post("/plans/:id/scenarios", requireAuth, async (req, res, next) => 
           expectedSaleableQuintals,
           expectedPricePerQuintalPaise,
           costLines,
+          needsRefresh: false,
           updatedAt: new Date(),
         },
         $inc: { version: 1 },
