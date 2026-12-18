@@ -76,7 +76,11 @@ rentalsRouter.post("/assets", requireRole("owner"), async (req, res, next) => {
     if (!transportPolicy.success) {
       return rentalError(req, res, 422, "VALIDATION_ERROR", "Check the transport modes, fees, and delivery radius.");
     }
-    const village = getVillageByCode(String(body.villageCode ?? "548101")) ?? getVillageByCode("548101")!;
+    const requestedVillage = body.villageCode === undefined ? "548101" : String(body.villageCode);
+    const village = getVillageByCode(requestedVillage);
+    if (!village) {
+      return rentalError(req, res, 422, "INVALID_VILLAGE", "Choose a supported pickup village.");
+    }
     const charges: RentalChargeBreakdown = {
       baseRatePaise: Number(body.baseRatePaise ?? 0),
       chargeableUnits: Number(body.chargeableUnits ?? 1),

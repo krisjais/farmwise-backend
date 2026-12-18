@@ -70,7 +70,7 @@ salesRouter.get("/sales", async (req, res, next) => {
     const field = fieldId && req.user ? await col("fields").findOne({ _id: fieldId as any, ownerId: req.user.id }) : null;
     if (fieldId && !field) return saleError(res, req.user ? 404 : 401, req.user ? "NOT_FOUND" : "UNAUTHENTICATED", "Choose a saved farm to search nearby.");
     const coordinates = field?.privatePoint?.coordinates ?? field?.coordinates;
-    const query: Record<string, unknown> = { listingType: "sale", saleStatus: "published" };
+    const query: Record<string, unknown> = { listingType: "sale", saleStatus: "published", moderationState: "published" };
     if (category?.success) query.category = category.data;
     if (maxPrice !== undefined) query["sale.pricePaise"] = { $lte: maxPrice };
     const assets = await col("assets").find(query).sort({ createdAt: -1 }).limit(100).toArray();
@@ -129,8 +129,26 @@ salesRouter.patch("/sales/:id", requireRole("owner", "farmer"), async (req, res,
     if (!input.success) return saleError(res, 422, "VALIDATION_ERROR", "Check listing changes.");
     if (input.data.action === "update" && !listingInput.partial().safeParse(input.data.listing).success) return saleError(res, 422, "VALIDATION_ERROR", "Check listing details.");
     const statuses = { reserved: "reserved", sold: "sold", pause: "paused", publish: "published", archive: "archived", update: "published" } as const;
+    const updates: Record<string, unknown> = { saleStatus: statuses[input.data.action], updatedAt: new Date() };
+    const listing = input.data.listing;
+    if (listing) {
+      if (listing.title !== undefined) updates.title = listing.title;
+      if (listing.category !== undefined) updates.category = listing.category;
+      if (listing.specs !== undefined) updates.specs = listing.specs;
+      if (listing.villageCode !== undefined) {
+        const village = getVillageByCode(listing.villageCode);
+        if (!village) return saleError(res, 422, "VALIDATION_ERROR", "Choose a supported pickup village.");
+        updates.villageCode = village.villageCode;
+        updates.villageName = `${village.nameEn}, ${village.districtNameEn}`;
+        updates.publicLocation = { type: "Point", coordinates: [village.centroid.lon, village.centroid.lat] };
+      }
+      // Sale details live under the nested sale document used by GET /sales.
+      for (const key of ["brand", "model", "year", "condition", "usage", "description", "pricePaise", "negotiable", "quantity", "transportModes", "deliveryBasePaise", "deliveryPerKmPaise"] as const) {
+        if (listing[key] !== undefined) updates[`sale.${key}`] = listing[key];
+      }
+    }
     const filter = { _id: req.params.id as any, ownerId: req.user!.id, listingType: "sale", termsVersion: input.data.termsVersion };
-    const updated = await col("assets").findOneAndUpdate(filter, { $set: { ...(input.data.listing ?? {}), saleStatus: statuses[input.data.action], updatedAt: new Date() }, $inc: { termsVersion: 1 } }, { returnDocument: "after" });
+    const updated = await col("assets").findOneAndUpdate(filter, { $set: updates, $inc: { termsVersion: 1 } }, { returnDocument: "after" });
     if (!updated) return saleError(res, 409, "LISTING_CHANGED", "Refresh the listing before editing it.");
     res.json({ id: String(updated._id), saleStatus: updated.saleStatus, termsVersion: updated.termsVersion });
   } catch (error) { next(error); }
@@ -140,7 +158,7 @@ salesRouter.post("/sales/:id/offers", requireAuth, async (req, res, next) => {
   try {
     const input = z.object({ amountPaise: z.number().int().positive().max(500_000_000), message: z.string().trim().max(500).optional() }).safeParse(req.body);
     if (!input.success) return saleError(res, 422, "VALIDATION_ERROR", "Enter a valid offer.");
-    const asset = await col("assets").findOne({ _id: req.params.id as any, listingType: "sale", saleStatus: "published" });
+    const asset = await col("assets").findOne({ _id: req.params.id as any, listingType: "sale", saleStatus: "published", moderationState: "published" });
     if (!asset) return saleError(res, 404, "NOT_FOUND", "This equipment is no longer available.");
     if (asset.ownerId === req.user!.id) return saleError(res, 422, "SELF_OFFER", "You cannot make an offer on your own listing.");
     const id = `offer_${crypto.randomBytes(8).toString("hex")}`;

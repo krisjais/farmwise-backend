@@ -1,6 +1,8 @@
 import crypto from "node:crypto";
 import { Router } from "express";
+import { z } from "zod";
 import {
+  CostLineSchema,
   CreatePlanSchema,
   generateFourScenarios,
   normalizeArea,
@@ -122,12 +124,21 @@ plansRouter.post("/plans/:id/scenarios", requireAuth, async (req, res, next) => 
       res.status(404).json({ error: { code: "NOT_FOUND", requestId: req.requestId, retryable: false, message: "Plan not found." } });
       return;
     }
-    const expectedSaleableQuintals = Number(req.body.expectedSaleableQuintals ?? existing.expectedSaleableQuintals);
-    const expectedPricePerQuintalPaise = Number(req.body.expectedPricePerQuintalPaise ?? existing.expectedPricePerQuintalPaise);
+    const parsed = z.object({
+      expectedSaleableQuintals: z.number().min(0).optional(),
+      expectedPricePerQuintalPaise: z.number().int().min(0).optional(),
+      costLines: z.array(CostLineSchema).optional(),
+    }).safeParse(req.body);
+    if (!parsed.success) {
+      res.status(422).json({ error: { code: "VALIDATION_ERROR", requestId: req.requestId, retryable: false, message: "Invalid plan scenario inputs." } });
+      return;
+    }
+    const expectedSaleableQuintals = parsed.data.expectedSaleableQuintals ?? Number(existing.expectedSaleableQuintals);
+    const expectedPricePerQuintalPaise = parsed.data.expectedPricePerQuintalPaise ?? Number(existing.expectedPricePerQuintalPaise);
     const current = existing.costLines as CostLine[];
     const confirmed = current.filter((line) => line.category === "equipment_rental" && line.linkedBookingId);
     const replaced = new Set(confirmed.map((line) => line.replacesLineId).filter(Boolean));
-    const supplied = (req.body.costLines ?? current) as CostLine[];
+    const supplied = (parsed.data.costLines ?? current) as CostLine[];
     const costLines = [
       ...supplied.filter((line) => line.category !== "equipment_rental" && !line.linkedBookingId)
         .map((line) => replaced.has(line.id) ? { ...line, active: false } : line),

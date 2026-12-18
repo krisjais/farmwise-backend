@@ -200,7 +200,11 @@ farmRouter.patch("/fields/:id", requireAuth, async (req, res, next) => {
       updates.villageCode = village.villageCode;
       updates.districtCode = village.districtCode;
     }
-    if (parsed.data.area && parsed.data.areaUnit) {
+    if (parsed.data.area !== undefined && !parsed.data.areaUnit) {
+      res.status(422).json({ error: { code: "VALIDATION_ERROR", requestId: req.requestId, retryable: false, message: "areaUnit is required when area is provided." } });
+      return;
+    }
+    if (parsed.data.area !== undefined && parsed.data.areaUnit) {
       const { acres, hectares } = normalizeArea(parsed.data.area, parsed.data.areaUnit);
       updates.areaAcres = acres;
       updates.areaHectares = hectares;
@@ -315,6 +319,32 @@ farmRouter.delete("/fields/:id/location", requireAuth, async (req, res, next) =>
     if (!updated) {
       res.status(404).json({ error: { code: "NOT_FOUND", requestId: req.requestId, retryable: false, message: "Field not found." } });
       return;
+    }
+    // Removing the pin moves the field back to its village centroid: refresh soil estimate and linked plans.
+    await col("plans").updateMany(
+      { fieldId: String(updated._id), ownerId: req.user!.id },
+      { $set: { needsRefresh: true, updatedAt: new Date() } }
+    );
+    await col("soilEvidence").deleteMany({ fieldId: String(updated._id), sourceKind: "map_estimate" });
+    const village = getVillageByCode(String(updated.villageCode));
+    if (village) {
+      const raster = await fetchSoilProfile(village.centroid.lat, village.centroid.lon, { forceRefresh: true });
+      if (raster.status === "OK" && raster.value !== null) {
+        await col("soilEvidence").insertOne({
+          _id: `se_${crypto.randomBytes(6).toString("hex")}`,
+          fieldId: String(updated._id),
+          property: "ph_water",
+          value: raster.value,
+          unit: "pH",
+          depthCm: raster.depthCm,
+          sourceKind: "map_estimate",
+          sourceName: raster.datasetVersion,
+          observedAt: raster.retrievedAt.slice(0, 10),
+          resolutionM: raster.resolutionM,
+          uncertainty: raster.uncertainty,
+          confirmedByFarmer: false,
+        } as any);
+      }
     }
     res.json({ ok: true, fieldId: String(updated._id), hasSavedPin: false, version: updated.version });
   } catch (err) {
@@ -575,7 +605,11 @@ farmRouter.post("/comparisons", async (req, res, next) => {
         res.status(404).json({ error: { code: "NOT_FOUND", requestId: req.requestId, retryable: false, message: "Field not found." } });
         return;
       }
-      if (req.user && String(field.ownerId) !== req.user.id) {
+      if (!req.user) {
+        res.status(401).json({ error: { code: "UNAUTHORIZED", requestId: req.requestId, retryable: false, message: "Sign in to compare crops for a saved field." } });
+        return;
+      }
+      if (String(field.ownerId) !== req.user.id) {
         res.status(404).json({ error: { code: "NOT_FOUND", requestId: req.requestId, retryable: false, message: "Field not found." } });
         return;
       }

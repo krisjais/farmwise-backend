@@ -270,8 +270,9 @@ reportsRouter.post("/reports/:id/confirm", requireAuth, async (req, res, next) =
       }
     }
 
+    // Replace all evidence for this report, even when all readings were cleared.
+    await col("soilEvidence").deleteMany({ reportId: String(existing._id) });
     if (evidenceDocs.length > 0) {
-      await col("soilEvidence").deleteMany({ reportId: String(existing._id) });
       await col("soilEvidence").insertMany(evidenceDocs);
     }
 
