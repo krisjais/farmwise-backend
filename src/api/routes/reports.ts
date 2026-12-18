@@ -3,7 +3,7 @@ import { Router } from "express";
 import { z } from "zod";
 import { col } from "../db.js";
 import { requireAuth } from "../middleware/auth.js";
-import { getVillageByCode } from "../../providers/index.js";
+import { findNearbySoilCentres, getVillageByCode, SOIL_SAMPLING_GUIDE } from "../../providers/index.js";
 import {
   analyzeSoilReportWithAI,
   buildEmptyDraft,
@@ -14,6 +14,61 @@ import {
 import { LocaleSchema } from "../../domain/index.js";
 
 export const reportsRouter = Router();
+
+reportsRouter.get("/soil-centres/public", (req, res) => {
+  const villageCode = typeof req.query.villageCode === "string" ? req.query.villageCode.trim() : "548101";
+  const locale = LocaleSchema.safeParse(req.query.locale).data ?? "en-IN";
+  const village = getVillageByCode(villageCode);
+  const point = village ? { type: "Point", coordinates: [village.centroid.lon, village.centroid.lat] } : null;
+  const info = findNearbySoilCentres(point);
+  res.json({
+    ...info,
+    locationBasis: village ? `Village centroid (${village.nameEn})` : "Unavailable",
+    samplingGuide: SOIL_SAMPLING_GUIDE[locale],
+  });
+});
+
+reportsRouter.get("/soil-centres", requireAuth, async (req, res, next) => {
+  try {
+    const fieldId = typeof req.query.fieldId === "string" ? req.query.fieldId.trim() : "";
+    const locale = req.user!.locale ?? "en-IN";
+    let fieldPoint: unknown = null;
+    let fieldName: string | null = null;
+    let hasSavedPin = false;
+    let locationBasis = "Missing farmland pin";
+    if (fieldId) {
+      const field = await col("fields").findOne({ _id: fieldId as any, ownerId: req.user!.id });
+      if (!field) {
+        res.status(404).json({
+          error: { code: "NOT_FOUND", requestId: req.requestId, retryable: false, message: "Field not found." },
+        });
+        return;
+      }
+      fieldPoint = field.privatePoint ?? null;
+      fieldName = String(field.name ?? "");
+      hasSavedPin = Boolean(field.privatePoint);
+      const village = getVillageByCode(String(field.villageCode ?? ""));
+      if (hasSavedPin) {
+        locationBasis = "Saved farmland pin";
+      } else if (village) {
+        fieldPoint = { type: "Point", coordinates: [village.centroid.lon, village.centroid.lat] };
+        locationBasis = `Village centroid (${village.nameEn})`;
+      }
+    }
+    const info = findNearbySoilCentres(fieldPoint);
+    res.setHeader("Cache-Control", "private, no-store");
+    res.json({
+      ...info,
+      hasSavedPin,
+      fieldId: fieldId || null,
+      fieldName,
+      locationBasis,
+      samplingGuide: SOIL_SAMPLING_GUIDE[locale],
+    });
+  } catch (err) {
+    next(err);
+  }
+});
 
 const ExtractReportSchema = z.object({
   fieldId: z.string().min(1),

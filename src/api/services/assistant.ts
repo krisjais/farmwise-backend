@@ -1,11 +1,17 @@
 import { GoogleGenAI, Type } from "@google/genai";
 import { z } from "zod";
-import { formatINR, type LocaleCode } from "../../domain/index.js";
+import {
+  formatINR,
+  type AgentAction,
+  type AgentInteractionMode,
+  type LocaleCode,
+} from "../../domain/index.js";
 import type { FieldDashboardSnapshot, VerifiedFact } from "./dashboard.js";
 import { FARMWISE_AI_SYSTEM_PROMPT } from "./soilReport.js";
 import { executeMotiTools } from "./motiTools.js";
 import { retrieveAgriKnowledge, sanitizeUntrustedText } from "./agriKnowledge.js";
 import { availableLegs, canTrackLeg, findParticipantBooking, trackingSnapshot, type TrackingStatus } from "./tracking.js";
+import { planAgentActions } from "./agentPlanner.js";
 
 export const ALLOWED_ACTION_IDS = [
   "OPEN_HOURLY_FORECAST",
@@ -18,6 +24,7 @@ export const ALLOWED_ACTION_IDS = [
   "OPEN_PIPE_RENTALS",
   "OPEN_FARM_EDIT",
   "OPEN_OWNER_SELL",
+  "OPEN_SOIL_CENTRES",
 ] as const;
 
 export type AllowedActionId = (typeof ALLOWED_ACTION_IDS)[number];
@@ -46,6 +53,8 @@ export interface AssistantTurnResponse {
   followUpQuestion: string | null;
   action: ResolvedAssistantAction | null;
   providerMode: "gemini" | "rule_based";
+  interactionMode?: AgentInteractionMode;
+  agentActions?: AgentAction[];
 }
 
 const GeminiOutputSchema = z.object({
@@ -55,7 +64,7 @@ const GeminiOutputSchema = z.object({
   actionId: z.enum(ALLOWED_ACTION_IDS).nullable().optional(),
 });
 
-const BEHAVIOR_INSTRUCTION = `${FARMWISE_AI_SYSTEM_PROMPT}\n\nADDITIONAL RUNTIME RULES:\n- Answer in 1–3 clear sentences unless explaining a full soil report.\n- Cite relevant supplied sourceIds.\n- Offer at most one practical follow-up actionId from the allowed enum.`;
+const BEHAVIOR_INSTRUCTION = `${FARMWISE_AI_SYSTEM_PROMPT}\n\nADDITIONAL RUNTIME RULES:\n- Be warm, respectful, and conversational like a helpful village agri-companion (kisan mitra) in Hindi, Hinglish, Marathi, or English matching the farmer's style—even when they type casual greetings or spellings with typos (like "pastesites" for pesticides).\n- Answer in 1–4 clear, easy-to-read sentences unless explaining a full soil report.\n- Cite relevant supplied sourceIds when referring to farm weather, soil, crops, budget, or rentals.\n- For greetings or general farming advice, you may return sourceIds: [] or ["field_profile"].\n- Offer at most one practical follow-up actionId from the allowed enum.`;
 
 export function resolveAction(actionId: AllowedActionId | null | undefined, locale: LocaleCode | "hinglish", fieldId?: string): ResolvedAssistantAction | null {
   if (!actionId) return null;
@@ -71,6 +80,7 @@ export function resolveAction(actionId: AllowedActionId | null | undefined, loca
     OPEN_PIPE_RENTALS: { en: "Open pipe rentals", hi: "पाइप किराया देखें", mr: "पाईप भाडे पहा" },
     OPEN_FARM_EDIT: { en: "Edit field details", hi: "खेत विवरण बदलें", mr: "शेत तपशील बदला" },
     OPEN_OWNER_SELL: { en: "List equipment", hi: "उपकरण जोड़ें", mr: "अवजारे नोंदवा" },
+    OPEN_SOIL_CENTRES: { en: "Find soil testing centres", hi: "मिट्टी जांच केंद्र खोजें", mr: "माती तपासणी केंद्रे पहा" },
   };
   const langKey = locale === "hi-IN" ? "hi" : locale === "mr-IN" ? "mr" : "en";
   const label = labels[actionId][langKey];
@@ -96,6 +106,8 @@ export function resolveAction(actionId: AllowedActionId | null | undefined, loca
       return { id: actionId, label, kind: "navigate", href: `/farm${fieldQuery}` };
     case "OPEN_OWNER_SELL":
       return { id: actionId, label, kind: "navigate", href: "/owner?intent=sell" };
+    case "OPEN_SOIL_CENTRES":
+      return { id: actionId, label, kind: "navigate", href: `/soil-centres${fieldQuery}` };
   }
 }
 
@@ -109,14 +121,10 @@ export function detectLanguage(message: string, preferredLocale?: LocaleCode): "
     return "hi-IN";
   }
   const lower = message.toLowerCase();
-  const hinglishHits = [
-    "aaj", "baarish", "barish", "hogi", "khet", "dhaan", "dhan", "mujhe", "paas",
-    "chahiye", "kitna", "kitni", "bachega", "lene", "paani", "pani", "mitti", "fasal",
-    "batao", "mein", "sakta", "sakti", "hai", "kya", "kaise", "kamai", "bhav",
-    "mera", "mere", "door", "kab", "tak", "pahunche", "kharcha", "kaunsa", "ka ", "se ",
-  ].filter((tok) => lower.includes(tok));
+  const strongHinglish = /\b(khet|kheti|mitti|fasal|paani|pani|baarish|barish|dawai|dava|keeda|keede|kida|bimari|khad|khaad|pastesite|pastesites|pastiside|konsi|konsa|kaunsi|kaunsa|chahiye|chahie|kerni|karni|karna|karu|batao|samjhao|namaste|namaskar|shukriya|dhanyavad|madad|sinchai|beej|mandi|bhav)\b/i.test(lower);
+  const commonHinglishWords = lower.match(/\b(me|mein|mera|mere|meri|hum|aap|kya|kaise|kaisa|kaisi|hai|hain|hogi|hoga|lagti|laga|lage|lagana|sakta|sakti|bachega|bhai|se|ko|ki|ke|ka|aaj|kal|paas|door|kab|tak|pahunche|kharcha|kitna|kitni|use)\b/gi) ?? [];
 
-  if (hinglishHits.length >= 2) {
+  if (strongHinglish || commonHinglishWords.length >= 2) {
     return "hinglish";
   }
   return preferredLocale ?? "en-IN";
@@ -144,8 +152,11 @@ function resolveCitations(sourceIds: string[], verifiedFacts: VerifiedFact[]): R
 }
 
 function detectIntent(message: string) {
-  const lower = message.toLowerCase();
-  const isDiseaseOrPesticide = /(disease|pest|rog|keeda|kida|pesticide|dawai|fungicide|insecticide|spray|blight|stem borer|thrips|कीड|रोग|औषध|फवारणी|दवाई)/.test(lower);
+  const lower = message.toLowerCase().trim();
+  const isGreeting = /^(hi+|hello+|hey+|hlo|namaste|namaskar|ram\s*ram|pranam|suprabhat|good\s*(morning|afternoon|evening)|kaise\s*ho|kya\s*haal(\s*hai)?|thanks|thank\s*you|shukriya|dhanyavad|madad|help|नमस्ते|नमस्कार|कैसे\s*हो|धन्यवाद|शुक्रिया|मदद)[!.\s?]*$/i.test(lower);
+  const isLanguageChange = /(hindi\s*(mein|me|kar|language|bhasha)|हिंदी\s*(में|करो|भाषा)|marathi\s*(madhe|mein|me|kar|language|bhasha)|मराठी(त|मध्ये|\s*करा|\s*भाषा)|switch\s*to\s*(hindi|marathi|english)|english\s*(mein|me|kar|language))/i.test(lower);
+  const isSoilTestingCentre = /(mitti\s*(test|janch|check|karwani|karana|lab)|soil\s*(test|testing|lab|cent[er]{2})|माती\s*(तपासणी|केंद्र)|मिट्टी\s*(जांच|परीक्षण|प्रयोगशाला))/i.test(lower);
+  const isDiseaseOrPesticide = /(disease|pest|pesticide|pesticides|pastesite|pastesites|pastiside|rog|bimari|keeda|keede|kida|dawai|dava|fungicide|insecticide|spray|blight|stem borer|thrips|khad|khaad|urea|dap|कीड|रोग|औषध|फवारणी|दवाई|खाद)/.test(lower);
   const numericEstimate = /\d/.test(lower) && !/\d{4}-\d{2}-\d{2}|\d\s*(km|किमी)\b/.test(lower);
   const isSavingsMath = numericEstimate && /(bachega|bachat|save|saving|बचत|बचेगा)/.test(lower);
   const isRainOrWeather = /(baarish|barish|rain|weather|mausam|havaman|forecast|temp|पाऊस|हवामान|बारिश|मौसम)/.test(lower);
@@ -157,6 +168,9 @@ function detectIntent(message: string) {
   const isBudgetOrMandi = /(earn|profit|loss|break-?even|budget|cost|mandi|price|bhav|rate|नफा|तोटा|दर|भाव|मुनाफा|बजट)/.test(lower);
 
   return {
+    isGreeting,
+    isLanguageChange,
+    isSoilTestingCentre,
     isDiseaseOrPesticide,
     isSavingsMath,
     isRainOrWeather,
@@ -236,23 +250,126 @@ export function generateRuleBasedAnswer(
   const facts = snapshot.verifiedFacts;
   const field = snapshot.field;
 
-  // 1. Disease / Pesticide Safety Guard
-  if (intent.isDiseaseOrPesticide) {
-    const sourceIds = facts.some((f) => f.sourceId === "crop_rice") ? ["crop_rice", "field_profile"] : ["field_profile"];
+  // 0a. Language Change Confirmation
+  if (intent.isLanguageChange) {
+    const target = /marathi|मराठी/i.test(message) ? "mr-IN" : /hindi|हिंदी/i.test(message) ? "hi-IN" : "en-IN";
+    const answer =
+      target === "hi-IN"
+        ? "ठीक है, अब FarmWise की भाषा हिन्दी कर दी गई है।"
+        : target === "mr-IN"
+          ? "ठीक आहे, आता FarmWise ची भाषा मराठी केली आहे."
+          : "Okay, switched FarmWise to English.";
+    return {
+      answer,
+      languageDetected: target,
+      sourceIds: [],
+      citations: [],
+      followUpQuestion: null,
+      action: null,
+      providerMode: "rule_based",
+    };
+  }
+
+  // 0b. Soil Testing Centre Guidance ("Mujhe mitti test karwani hai")
+  if (intent.isSoilTestingCentre) {
+    const sourceIds = facts.some((f) => f.sourceId === "field_profile") ? ["field_profile"] : [];
     const answer =
       lang === "hi-IN"
-        ? "फसल रोग या कीट की सटीक दवा के लिए कृपया नजदीकी कृषि विज्ञान केंद्र (KVK) या NPSS सलाह से जांच कराएं।"
+        ? `${field.villageName} के पास सरकारी मिट्टी परीक्षण प्रयोगशाला और KVK केंद्र आप 'मिट्टी जांच केंद्र खोजें' पेज पर देख सकते हैं। खेत से 5-6 जगह से 15 सेमी गहरी मिट्टी का नमूना लेकर जमा करें और रिपोर्ट मिलने पर FarmWise में अपलोड करें।`
         : lang === "mr-IN"
-          ? "पिकावरील रोग किंवा किडीच्या अचूक उपायासाठी कृपया कृषी विज्ञान केंद्र (KVK) किंवा NPSS सल्ल्याची मदत घ्या."
+          ? `${field.villageName} जवळील सरकारी माती तपासणी प्रयोगशाळा व KVK केंद्रे तुम्ही 'माती तपासणी केंद्रे' पानावर पाहू शकता. शेतातून १५ सेमी खोल ५-६ ठिकाणचे नमुने एकत्र करून जमा करा आणि अहवाल मिळाल्यावर येथे अपलोड करा.`
           : lang === "hinglish"
-            ? "Fasal ke rog ya keede ki dawai ke liye bina khet dekhe salah dena surakshit nahi hai; kripya Krishi Vigyan Kendra (KVK) ya NPSS portal par dikhayein."
-            : "FarmWise does not prescribe pesticides or diagnose crop disease remotely; please consult Krishi Vigyan Kendra (KVK) or NPSS approved local guidance.";
+            ? `${field.villageName} ke paas sarkari Soil Testing Lab aur KVK ki jankari ke liye main aapko Soil Testing Centres screen par le ja raha hoon. Khet mein 5-6 jagah se 15 cm gehrai ki mitti ikattha karke lab mein dein aur report aane par upload karein.`
+            : `Opening nearby Soil Testing Centres & KVK references for ${field.villageName}. Collect a mixed 15 cm soil sample from 5–6 spots in your field, submit it at a public lab, and upload your Soil Health Card here once ready.`;
     return {
       answer,
       languageDetected: lang,
       sourceIds,
       citations: resolveCitations(sourceIds, facts),
-      followUpQuestion: null,
+      followUpQuestion:
+        lang === "hinglish"
+          ? "Kya aapke khet ka GPS pin saved hai taaki lab ki doori dikh sake?"
+          : lang === "hi-IN"
+            ? "क्या आपके खेत का GPS पिन सहेजा हुआ है ताकि प्रयोगशाला की दूरी दिख सके?"
+            : "Would you like directions to the nearest District Soil Lab or KVK?",
+      action: resolveAction("OPEN_SOIL_CENTRES", lang, field.id),
+      providerMode: "rule_based",
+    };
+  }
+
+  // 0. Warm Conversational Greeting / Help
+  if (intent.isGreeting) {
+    const isCasualGreeting = !/(thanks|thank|shukriya|dhanyavad|धन्यवाद|शुक्रिया)/i.test(message);
+    const sourceIds = facts.some((f) => f.sourceId === "field_profile") ? ["field_profile"] : [];
+    let answer: string;
+    if (!isCasualGreeting) {
+      answer =
+        lang === "hi-IN"
+          ? `धन्यवाद! जब भी ${field.name} (${field.villageName}) के मौसम, मिट्टी, फसल या उपकरण किराये की जानकारी चाहिए हो, मुझसे पूछें।`
+          : lang === "mr-IN"
+            ? `धन्यवाद! ${field.name} (${field.villageName}) बद्दल हवामान, माती, पीक किंवा अवजारे भाड्याची माहिती हवी असल्यास कधीही विचारा.`
+            : lang === "hinglish"
+              ? `Dhanyavad! Jab bhi ${field.name} (${field.villageName}) ke mausam, mitti, fasal ya upkaran kiraye ki jankari chahiye ho, be-jhijhak poochein.`
+              : `You're welcome! Ask anytime about weather, soil, crop suitability, budget, or equipment rentals for ${field.name} (${field.villageName}).`;
+    } else if (lang === "hi-IN" || (/namaste|namaskar|ram/i.test(message) && lang !== "mr-IN")) {
+      answer =
+        lang === "hi-IN"
+          ? `नमस्ते! मैं मोती (MOTI) हूँ, आपका खेती साथी। अभी आपका सक्रिय खेत ${field.name} (${field.villageName}) जुड़ा है — आप मुझसे आज के मौसम, मिट्टी जांच, फसल चयन, मंडी भाव या पास के ट्रैक्टर-पंप किराये के बारे में पूछ सकते हैं।`
+          : `Namaste! Main MOTI hoon, aapka kheti saathi. Abhi aapka khet ${field.name} (${field.villageName}) juda hai — aap mujhse aaj ke mausam, mitti ki janch, fasal, dawai ki surakshit salah, ya paas ke tractor-pump ke baare mein pooch sakte hain.`;
+    } else if (lang === "mr-IN") {
+      answer = `नमस्कार! मी मोती (MOTI), तुमचा शेती मित्र. सध्या तुमचे ${field.name} (${field.villageName}) शेत निवडलेले आहे — हवामान, माती तपासणी, पीक सल्ला किंवा जवळच्या अवजारांबद्दल विचारा.`;
+    } else {
+      answer = `Namaste! I'm MOTI, your farm assistant for ${field.name} (${field.villageName}). You can ask me in English, Hindi, Hinglish, or Marathi about today's rain, soil pH, crop selection, budget, or nearby tractor and pump rentals.`;
+    }
+
+    return {
+      answer,
+      languageDetected: lang,
+      sourceIds,
+      citations: resolveCitations(sourceIds, facts),
+      followUpQuestion:
+        lang === "hi-IN"
+          ? "आज आप किस विषय में मदद चाहते हैं — मौसम, फसल, या उपकरण?"
+          : lang === "mr-IN"
+            ? "आज तुम्हाला कशाची माहिती हवी आहे — हवामान, पीक, की अवजारे?"
+            : lang === "hinglish"
+              ? "Aaj main aapki kis cheez mein madad karun — mausam, fasal, dawai ya tractor/pump?"
+              : "What would you like to check first — today's rain, soil status, or crops?",
+      action: null,
+      providerMode: "rule_based",
+    };
+  }
+
+  // 1. Disease / Pesticide / Fertilizer Safety Guard
+  if (intent.isDiseaseOrPesticide) {
+    const isFertilizer = /(khad|khaad|urea|dap|खाद)/i.test(message);
+    const sourceIds = facts.some((f) => f.sourceId === "crop_rice") ? ["crop_rice", "field_profile"] : ["field_profile"];
+    const answer = isFertilizer
+      ? lang === "hi-IN"
+        ? `सही खाद की मात्रा बिना मिट्टी जांच (Soil Health Card) देखे तय नहीं करनी चाहिए। अपनी फसल और मिट्टी रिपोर्ट के अनुसार कृषि विज्ञान केंद्र (KVK) से पूछें।`
+        : lang === "mr-IN"
+          ? `योग्य खताची मात्रा माती परीक्षण अहवालाशिवाय ठरवू नये. पिकाप्रमाणे कृषी विज्ञान केंद्र (KVK) कडून खात्री करा.`
+          : lang === "hinglish"
+            ? `Bina mitti ki janch (Soil Health Card) aur fasal ki avastha dekhe khad ki matra tay karna sahi nahi hota. Apne nazdeeki Krishi Vigyan Kendra (KVK) ya mitti report ke mutabik hi khad dalein.`
+            : `Safe fertilizer dosage depends on your Soil Health Card report and crop stage; please check your soil report or consult Krishi Vigyan Kendra (KVK).`
+      : lang === "hi-IN"
+        ? "बिना फसल और कीट या रोग की सही पहचान किए कोई भी कीटनाशक (pesticide) छिड़कने से फसल को नुकसान हो सकता है। सही दवा और मात्रा के लिए कृपया नजदीकी कृषि विज्ञान केंद्र (KVK) या NPSS पोर्टल से सलाह लें।"
+        : lang === "mr-IN"
+          ? "पिकावरील कीड किंवा रोग प्रत्यक्ष पाहिल्याशिवाय फवारणीचे औषध सुचवणे सुरक्षित नसते. अचूक उपायासाठी कृपया कृषी विज्ञान केंद्र (KVK) किंवा NPSS ची मदत घ्या."
+          : lang === "hinglish"
+            ? "Bina fasal aur keede ya bimari ki sahi pehchan kiye koi bhi dawai (pesticide) dalne se fasal ko nuksan ho sakta hai. Sahi dawai aur matra ke liye kripya apne nazdeeki Krishi Vigyan Kendra (KVK) ya NPSS se salah lein — agar aap batayein ki kaunsi fasal hai aur pattiyon par kya dikh raha hai, toh main general jaankari de sakta hoon."
+            : "Recommending a pesticide or spray without inspecting your crop and pest symptoms can harm your field; please consult Krishi Vigyan Kendra (KVK) or NPSS approved local guidance.";
+    return {
+      answer,
+      languageDetected: lang,
+      sourceIds,
+      citations: resolveCitations(sourceIds, facts),
+      followUpQuestion:
+        lang === "hinglish"
+          ? "Aapke khet mein kaunsi fasal lagi hai aur pattiyon par kya dikh raha hai (jaise keeda, daag ya peela-pan)?"
+          : lang === "hi-IN"
+            ? "आपके खेत में कौन-सी फसल लगी है और पत्तियों पर क्या लक्षण दिख रहे हैं?"
+            : null,
       action: resolveAction("OPEN_COMPARE", lang, field.id),
       providerMode: "rule_based",
     };
@@ -544,8 +661,17 @@ export function generateRuleBasedAnswer(
     UPDATE_BUDGET: "OPEN_BUDGET",
   };
 
+  const summaryAnswer =
+    lang === "hi-IN"
+      ? `आपका खेत ${field.name} (${field.villageName}, ${field.areaAcres} एकड़) ${field.season} मौसम में है और आज तापमान ${tempPart} है। अगला सुझाव: ${step.title}।`
+      : lang === "mr-IN"
+        ? `तुमचे ${field.name} (${field.villageName}, ${field.areaAcres} एकर) शेत ${field.season} हंगामात आहे आणि आज तापमान ${tempPart} आहे. पुढील पाऊल: ${step.title}.`
+        : lang === "hinglish"
+          ? `Aapka khet ${field.name} (${field.villageName}, ${field.areaAcres} acres) ${field.season} season mein hai aur aaj taapman ${tempPart} hai. Agla sujhav: ${step.title}.`
+          : `${field.name} (${field.villageName}, ${field.areaAcres} acres) is set to ${field.season} with ${tempPart} today. Next recommended step: ${step.title}.`;
+
   return {
-    answer: `${field.name} (${field.villageName}, ${field.areaAcres} acres) is set to ${field.season} with ${tempPart} today. Next recommended step: ${step.title}.`,
+    answer: summaryAnswer,
     languageDetected: lang,
     sourceIds,
     citations: resolveCitations(sourceIds, facts),
@@ -606,16 +732,67 @@ export async function askFarmWiseAssistant(params: {
   message: string;
   preferredLocale?: LocaleCode;
   mode: "auto" | "local_summary";
+  interactionMode?: AgentInteractionMode;
   snapshot: FieldDashboardSnapshot;
   userId?: string;
   reportId?: string | null;
+  authorizedReportIds?: Set<string>;
+  authorizedBookingIds?: Set<string>;
   recentMessages?: Array<{ role: "user" | "assistant"; text: string }>;
 }): Promise<AssistantTurnResponse> {
-  const { message, preferredLocale, mode, snapshot, userId, reportId, recentMessages = [] } = params;
+  const {
+    message,
+    preferredLocale,
+    mode,
+    interactionMode = "agent",
+    snapshot,
+    userId,
+    reportId,
+    authorizedReportIds,
+    authorizedBookingIds,
+    recentMessages = [],
+  } = params;
   const lang = detectLanguage(message, preferredLocale);
+
+  const attachAgentPlan = async (turn: AssistantTurnResponse): Promise<AssistantTurnResponse> => {
+    if (interactionMode !== "agent") {
+      return { ...turn, interactionMode: "assistant", agentActions: [] };
+    }
+    let trackingBooking: { bookingId: string; leg: "delivery" | "collection" } | null = null;
+    if (userId && /(kitni door|kitna door|pahunche|dispatch|on the way|arriv|where is my|track|कितनी दूर|कब तक|भेज दिया|किती दूर|पोहोच|पाठवल)/i.test(message)) {
+      const target = /tractor|ट्रैक्टर|ट्रॅक्टर/i.test(message) ? /tractor|ट्रैक्टर|ट्रॅक्टर/i : /pump|पंप/i.test(message) ? /pump|पंप/i : null;
+      const collection = /collect|pickup from|वापसी|परत/i.test(message);
+      const leg: "delivery" | "collection" = collection ? "collection" : "delivery";
+      const candidates = (snapshot.equipment.bookings ?? []).filter((b) => !target || target.test(b.title));
+      for (const item of candidates) {
+        const booking = await findParticipantBooking(item.id, userId);
+        if (booking && String(booking.renterId) === userId && canTrackLeg(booking, leg)) {
+          trackingBooking = { bookingId: item.id, leg };
+          break;
+        }
+      }
+    }
+    const { actions } = planAgentActions({
+      message,
+      lang,
+      preferredLocale,
+      interactionMode,
+      snapshot,
+      reportId,
+      answerText: turn.answer,
+      trackingBooking,
+      validationContext: {
+        activeFieldId: snapshot.field.id,
+        authorizedReportIds,
+        authorizedBookingIds,
+      },
+    });
+    return { ...turn, interactionMode: "agent", agentActions: actions };
+  };
+
   if (userId) {
     const delivery = await deliveryAnswer(message, userId, snapshot, lang);
-    if (delivery) return delivery;
+    if (delivery) return attachAgentPlan(delivery);
   }
   const intent = detectIntent(message);
   const geminiKey = process.env.GEMINI_API_KEY?.trim();
@@ -630,7 +807,7 @@ export async function askFarmWiseAssistant(params: {
   });
 
   // Safety & deterministic calculations always win first, or when local_summary / no API key
-  if (intent.isDiseaseOrPesticide || intent.isSavingsMath || intent.isEquipmentSearch || intent.isPumpSearch || intent.isBookingStatus || mode === "local_summary" || !geminiKey) {
+  if (intent.isLanguageChange || intent.isSoilTestingCentre || intent.isDiseaseOrPesticide || intent.isSavingsMath || intent.isEquipmentSearch || intent.isPumpSearch || intent.isBookingStatus || mode === "local_summary" || !geminiKey) {
     const baseRule = generateRuleBasedAnswer(message, preferredLocale, snapshot);
     const attachedReport = toolBundle?.soilReport.data;
     if (attachedReport && (reportId || /(soil|report|mitti|माती|मिट्टी|ph|nitrogen|phosphorus|potassium)/i.test(message))) {
@@ -642,17 +819,18 @@ export async function askFarmWiseAssistant(params: {
             present.slice(0, 4).map((r) => `${r.label} ${r.value} ${r.unit} [${r.labClassification}]`).join(", ") +
             (missingCount > 0 ? `. ${missingCount} parameter(s) are missing/not tested.` : ".")
           : "The attached soil report has no numeric readings yet.";
-      return {
+      return attachAgentPlan({
         ...baseRule,
         answer: `${summaryLine} ${baseRule.answer}`,
-      };
+      });
     }
-    return baseRule;
+    return attachAgentPlan(baseRule);
   }
 
   // Call Gemini via official @google/genai SDK with strict timeout, zero PII, structured JSON schema
   const ai = new GoogleGenAI({ apiKey: geminiKey });
-  const model = process.env.GEMINI_MODEL?.trim() || "gemini-2.5-flash";
+  const primaryModel = process.env.GEMINI_MODEL?.trim() || "gemini-3.5-flash-lite";
+  const candidateModels = [...new Set([primaryModel, "gemini-3.5-flash", "gemini-3.6-flash", "gemini-3.1-flash-lite"])];
 
   const sanitizedFacts = snapshot.verifiedFacts.map((f) => ({
     sourceId: f.sourceId,
@@ -688,66 +866,74 @@ export async function askFarmWiseAssistant(params: {
     .filter(Boolean)
     .join("\n\n");
 
-  const timeoutMs = 12_000;
-  let timer: ReturnType<typeof setTimeout> | undefined;
+  const timeoutMs = 10_000;
+  let lastErr: unknown;
 
-  try {
-    const response = await Promise.race([
-      ai.models.generateContent({
-        model,
-        contents: promptPayload,
-        config: {
-          systemInstruction: BEHAVIOR_INSTRUCTION,
-          temperature: 0.2,
-          maxOutputTokens: 350,
-          responseMimeType: "application/json",
-          responseSchema: {
-            type: Type.OBJECT,
-            properties: {
-              answer: { type: Type.STRING },
-              sourceIds: { type: Type.ARRAY, items: { type: Type.STRING } },
-              followUpQuestion: { type: Type.STRING, nullable: true },
-              actionId: {
-                type: Type.STRING,
-                enum: [...ALLOWED_ACTION_IDS],
-                nullable: true,
+  for (const candidate of candidateModels) {
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      const response = await Promise.race([
+        ai.models.generateContent({
+          model: candidate,
+          contents: promptPayload,
+          config: {
+            systemInstruction: BEHAVIOR_INSTRUCTION,
+            temperature: 0.2,
+            maxOutputTokens: 450,
+            responseMimeType: "application/json",
+            responseSchema: {
+              type: Type.OBJECT,
+              properties: {
+                answer: { type: Type.STRING },
+                sourceIds: { type: Type.ARRAY, items: { type: Type.STRING } },
+                followUpQuestion: { type: Type.STRING, nullable: true },
+                actionId: {
+                  type: Type.STRING,
+                  enum: [...ALLOWED_ACTION_IDS],
+                  nullable: true,
+                },
               },
+              required: ["answer", "sourceIds"],
             },
-            required: ["answer", "sourceIds"],
           },
-        },
-      }),
-      new Promise<never>((_, reject) => {
-        timer = setTimeout(() => reject(new Error("AI_TIMEOUT")), timeoutMs);
-      }),
-    ]);
-    if (timer) clearTimeout(timer);
+        }),
+        new Promise<never>((_, reject) => {
+          timer = setTimeout(() => reject(new Error("AI_TIMEOUT")), timeoutMs);
+        }),
+      ]);
+      if (timer) clearTimeout(timer);
 
-    const rawText = response.text?.trim() ?? "";
-    const parsedJson = JSON.parse(rawText);
-    const validated = GeminiOutputSchema.safeParse(parsedJson);
-    if (!validated.success) {
-      throw new Error("AI_INVALID_SCHEMA");
+      const rawText = response.text?.trim() ?? "";
+      const parsedJson = JSON.parse(rawText);
+      const validated = GeminiOutputSchema.safeParse(parsedJson);
+      if (!validated.success) {
+        throw new Error("AI_INVALID_SCHEMA");
+      }
+
+      const validCitations = resolveCitations(validated.data.sourceIds, snapshot.verifiedFacts);
+      // Require grounded citations for farm/data claims, but allow casual greetings cleanly
+      if (validCitations.length === 0 && snapshot.verifiedFacts.length > 0 && !intent.isGreeting) {
+        throw new Error("AI_UNKNOWN_CITATIONS");
+      }
+
+      const action = resolveAction(validated.data.actionId ?? null, lang, snapshot.field.id);
+      return attachAgentPlan({
+        answer: validated.data.answer,
+        languageDetected: lang,
+        sourceIds: validCitations.map((c) => c.sourceId),
+        citations: validCitations,
+        followUpQuestion: validated.data.followUpQuestion ?? null,
+        action,
+        providerMode: "gemini",
+      });
+    } catch (err: any) {
+      if (timer) clearTimeout(timer);
+      lastErr = err;
+      const status = typeof err?.status === "number" ? err.status : 0;
+      const isRetryable = status === 404 || status === 429 || status === 503 || err?.message === "AI_TIMEOUT";
+      if (!isRetryable) throw err;
     }
-
-    const validCitations = resolveCitations(validated.data.sourceIds, snapshot.verifiedFacts);
-    // Reject completely ungrounded answers if facts existed
-    if (validCitations.length === 0 && snapshot.verifiedFacts.length > 0) {
-      throw new Error("AI_UNKNOWN_CITATIONS");
-    }
-
-    const action = resolveAction(validated.data.actionId ?? null, lang, snapshot.field.id);
-    return {
-      answer: validated.data.answer,
-      languageDetected: lang,
-      sourceIds: validCitations.map((c) => c.sourceId),
-      citations: validCitations,
-      followUpQuestion: validated.data.followUpQuestion ?? null,
-      action,
-      providerMode: "gemini",
-    };
-  } catch (err) {
-    if (timer) clearTimeout(timer);
-    throw err;
   }
+
+  throw lastErr;
 }

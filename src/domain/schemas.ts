@@ -31,7 +31,7 @@ export const ResolveLocationSchema = z.object({
   lat: z.number().min(-90).max(90),
   lon: z.number().min(-180).max(180),
   accuracyM: z.number().min(0).max(100000).optional(),
-  mode: z.enum(["pin", "gps"]),
+  mode: z.enum(["pin", "gps"]).default("pin"),
 });
 
 export const CreateFieldSchema = z.object({
@@ -88,6 +88,7 @@ export const AskAssistantSchema = z.object({
   conversationId: z.string().trim().min(1).max(80).optional(),
   dashboardVersion: z.string().trim().max(120).optional(),
   mode: z.enum(["auto", "local_summary"]).default("auto"),
+  interactionMode: z.enum(["assistant", "agent"]).default("agent"),
 });
 
 export const CreateSoilTestSchema = z.object({

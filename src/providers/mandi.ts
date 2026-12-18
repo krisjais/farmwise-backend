@@ -142,6 +142,15 @@ export function normalizeCropId(raw?: string | null): string | undefined {
   if (lower.includes("onion") || lower.includes("kanda") || lower.includes("कांदा") || lower.includes("प्याज")) return "onion";
   if (lower.includes("rice") || lower.includes("paddy") || lower.includes("dhan") || lower.includes("भात") || lower.includes("धान")) return "rice";
   if (lower.includes("cotton") || lower.includes("kapas") || lower.includes("कापूस") || lower.includes("कपास")) return "cotton";
+  if (lower.includes("grape") || lower.includes("draksha") || lower.includes("द्राक्ष") || lower.includes("अंगूर")) return "grapes";
+  if (lower.includes("banana") || lower.includes("kela") || lower.includes("केळ") || lower.includes("केला")) return "banana";
+  if (lower.includes("orange") || lower.includes("santra") || lower.includes("संत्र") || lower.includes("संतरा")) return "orange";
+  if (lower.includes("pomegranate") || lower.includes("anar") || lower.includes("डाळिंब") || lower.includes("अनार")) return "pomegranate";
+  if (lower.includes("strawberry") || lower.includes("स्ट्रॉबेरी")) return "strawberry";
+  if (lower.includes("sugarcane") || lower.includes("ऊस") || lower.includes("गन्ना")) return "sugarcane";
+  if (lower.includes("mango") || lower.includes("आंबा") || lower.includes("आम")) return "mango";
+  if (lower.includes("chikoo") || lower.includes("chiku") || lower.includes("sapota") || lower.includes("चिकू") || lower.includes("सपोटा")) return "chikoo";
+  if (lower.includes("pulse") || lower.includes("tur") || lower.includes("arhar") || lower.includes("gram") || lower.includes("harbhara") || lower.includes("हरभरा") || lower.includes("तूर") || lower.includes("डाळ") || lower.includes("moong") || lower.includes("urad")) return "pulses";
   return raw.trim().toLowerCase();
 }
 
@@ -174,10 +183,10 @@ function filterObservations(
     const m = filter.market.toLowerCase();
     rows = rows.filter((r) => r.market.toLowerCase().includes(m));
   }
-  if (filter?.district && rows.length > 0) {
+  if (filter?.district) {
     const d = filter.district.toLowerCase();
-    const districtMatches = rows.filter((r) => r.district.toLowerCase().includes(d));
-    if (districtMatches.length > 0) rows = districtMatches;
+    // Never present another district's mandi quote as a local price.
+    rows = rows.filter((r) => r.district.toLowerCase().includes(d));
   }
   return rows;
 }
@@ -231,8 +240,10 @@ export function getMandiPrices(filter?: { cropId?: string; market?: string; dist
       freshness: "unavailable",
       isDemoData: !hasImported && isDemoMode,
       note: requestedCropId
-        ? `No current mandi record found for ${requestedCropId}. Enter your expected local price in Budget assumptions.`
-        : "No matching mandi price records available.",
+        ? `No current mandi record found for ${requestedCropId}${filter?.district ? ` in ${filter.district}` : ""}. Enter your expected local price in Budget assumptions.`
+        : filter?.district
+          ? `No matching mandi price records available in ${filter.district}. Enter your expected local price in Budget assumptions.`
+          : "No matching mandi price records available.",
       provenance: createProvenance({
         value: null,
         unit: "INR / quintal",

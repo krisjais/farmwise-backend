@@ -16,7 +16,7 @@ import { getVillageByCode } from "../../providers/index.js";
 import { indianLocalDate, TransportModeSchema, TransportPolicySchema } from "../../domain/transport.js";
 import { col, getClient } from "../db.js";
 import { requireAuth, requireRole } from "../middleware/auth.js";
-import { discoverRentals, getRentalField, getTransportPolicy, quoteRental, rentalDates } from "../services/rentals.js";
+import { discoverRentals, getRentalField, getRentalFieldMeta, getTransportPolicy, quoteRental, rentalDates } from "../services/rentals.js";
 import { eraseTrackingLocation, saveDestination } from "../services/tracking.js";
 
 export const rentalsRouter = Router();
@@ -39,21 +39,23 @@ rentalsRouter.get("/assets", async (req, res, next) => {
 
     if ((hasDates && !dates) ||
       (req.query.transportMode !== undefined && !mode.success) ||
-      (req.query.radiusKm !== undefined && ![10, 15, 25, 50].includes(radiusKm)) ||
+      (req.query.radiusKm !== undefined && ![5, 10, 15, 25, 50].includes(radiusKm)) ||
       (req.query.maxPayablePaise !== undefined && (!Number.isSafeInteger(maxPayablePaise) || maxPayablePaise < 0))) {
       return rentalError(req, res, 422, "VALIDATION_ERROR", "Check the rental dates, radius, transport option, and maximum payable amount.");
     }
 
     let field;
+    let fieldMeta;
     if (fieldId) {
       if (!req.user) return rentalError(req, res, 401, "UNAUTHENTICATED", "Sign in to use your active farm.");
       const record = await col("fields").findOne({ _id: fieldId as any, ownerId: req.user.id });
       if (!record) return rentalError(req, res, 404, "NOT_FOUND", "Selected farm was not found.");
       field = getRentalField(record);
+      fieldMeta = getRentalFieldMeta(record);
     }
 
     const discovery = await discoverRentals({
-      field, category, sortBy, dates: dates ?? undefined,
+      field, fieldMeta, category, sortBy, dates: dates ?? undefined,
       radiusKm: Number.isFinite(radiusKm) && radiusKm > 0 ? radiusKm : undefined,
       includeHeldFor: req.query.includeHeld === "true" ? req.user?.id : undefined,
       maxPayablePaise: req.query.maxPayablePaise === undefined ? undefined : maxPayablePaise,

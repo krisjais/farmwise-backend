@@ -1,5 +1,13 @@
 # farmwise-backend
 
+## Cloudinary equipment photos
+
+Set `CLOUDINARY_CLOUD_NAME`, `CLOUDINARY_API_KEY`, and `CLOUDINARY_API_SECRET` in the backend environment. Keep the API secret on the server and restart the API after setting these values. If they are missing, photo uploads return `503 MEDIA_UNAVAILABLE` and the remaining marketplace APIs continue to work.
+
+Signed-in farmers and equipment owners upload a multipart image as field `file` to `POST /api/v1/media/equipment`. The endpoint accepts JPEG, PNG, and WebP files up to 8 MB, checks file signatures, and streams the image to the private `farmwise/equipment` Cloudinary folder. It returns a short-lived media ID and secure URL. Sale listing creation supplies those IDs as `mediaIds`. The backend verifies ownership and expiry, claims each photo for one listing, and saves Cloudinary URLs in the existing sale asset. Unattached uploads expire after 24 hours. `DELETE /api/v1/media/equipment/:id` removes an unattached image owned by the caller.
+
+Install the backend dependencies with `npm install` after pulling this change.
+
 ## Hyperlocal rentals
 
 The website and Expo app use the same backend. MOTI reads the same discovery results and recent bookings for the active farm. When a rental links to a season plan, the backend applies its confirmed expense once.

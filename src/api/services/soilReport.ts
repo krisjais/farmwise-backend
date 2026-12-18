@@ -174,7 +174,7 @@ export async function extractSoilReportWithVision(params: {
   }
 
   const ai = new GoogleGenAI({ apiKey: geminiKey });
-  const model = process.env.GEMINI_MODEL?.trim() || "gemini-2.5-flash";
+  const model = process.env.GEMINI_MODEL?.trim() || "gemini-3.5-flash-lite";
 
   const prompt = [
     "Extract ONLY soil test measurements and metadata explicitly visible in this Soil Health Card or laboratory report.",
@@ -296,7 +296,7 @@ export async function analyzeSoilReportWithAI(params: {
   }
 
   const ai = new GoogleGenAI({ apiKey: geminiKey });
-  const model = process.env.GEMINI_MODEL?.trim() || "gemini-2.5-flash";
+  const model = process.env.GEMINI_MODEL?.trim() || "gemini-3.5-flash-lite";
 
   const structuredPayload = {
     preferredLanguage: params.locale,

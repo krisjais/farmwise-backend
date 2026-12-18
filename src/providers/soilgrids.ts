@@ -39,9 +39,13 @@ const ATTRIBUTION = "ISRIC — World Soil Information (SoilGrids 2.0), CC BY 4.0
 
 const soilCache = new Map<string, { data: SoilRasterLookupResult; cachedAtMs: number }>();
 const SOIL_CACHE_TTL_MS = 24 * 60 * 60 * 1000; // 24 hours
+// Short outage circuit breaker: do not block every field/dashboard request for 16 s while ISRIC is unreachable.
+const LIVE_OUTAGE_COOLDOWN_MS = 2 * 60 * 1000;
+let liveOutageUntilMs = 0;
 
 export function clearSoilCache(): void {
   soilCache.clear();
+  liveOutageUntilMs = 0;
 }
 
 export function isValidCoordinatePair(lat: number, lon: number): boolean {
@@ -277,19 +281,21 @@ export async function fetchSoilProfile(
   }
 
   const enableLive = options?.enableLive ?? process.env.ENABLE_LIVE_SOILGRIDS === "true";
-  if (enableLive) {
+  if (enableLive && Date.now() >= liveOutageUntilMs) {
+    let gotHttpResponse = false;
     const url =
       `https://rest.isric.org/soilgrids/v2.0/properties/query?lon=${lon.toFixed(4)}&lat=${lat.toFixed(4)}` +
-      `&property=phh2o&property=soc&property=clay&property=sand&property=silt&property=nitrogen&depth=0-5cm&value=mean`;
+      `&property=phh2o&property=soc&property=clay&property=sand&property=silt&property=nitrogen&property=cec&property=bdod&depth=0-5cm&value=mean`;
 
     for (let attempt = 0; attempt < 2; attempt++) {
       try {
         const controller = new AbortController();
-        const timeout = setTimeout(() => controller.abort(), 4500);
+        const timeout = setTimeout(() => controller.abort(), 8000);
         const res = await fetch(url, { signal: controller.signal });
         clearTimeout(timeout);
 
         if (res.ok) {
+          gotHttpResponse = true;
           const json = (await res.json()) as {
             properties?: {
               layers?: Array<{
@@ -342,8 +348,8 @@ export async function fetchSoilProfile(
                 siltPct: convertSoilGridsValue("silt", getRaw("silt")),
                 organicCarbonGkg: convertSoilGridsValue("soc", getRaw("soc")),
                 totalNitrogenGkg: convertSoilGridsValue("nitrogen", getRaw("nitrogen")),
-                bulkDensityKgDm3: null,
-                cecCmolKg: null,
+                bulkDensityKgDm3: convertSoilGridsValue("bdod", getRaw("bdod")),
+                cecCmolKg: convertSoilGridsValue("cec", getRaw("cec")),
                 textureClass: null,
                 note: "Live SoilGrids 250 m estimate. Total N is not plant-available N; P and K require a Soil Health Card lab test.",
               },
@@ -355,6 +361,9 @@ export async function fetchSoilProfile(
       } catch {
         // Bounded retry on transient network timeout, then fall back cleanly
       }
+    }
+    if (!gotHttpResponse) {
+      liveOutageUntilMs = Date.now() + LIVE_OUTAGE_COOLDOWN_MS;
     }
   }
 

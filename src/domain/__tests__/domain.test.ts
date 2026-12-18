@@ -412,3 +412,102 @@ describe("Phase 3 MOTI AI Tools, RAG Knowledge Retrieval & Prompt Injection Guar
     assert.equal(fb.data, null);
   });
 });
+
+describe("Phase 5 Agentic MOTI Action Validation & Soil Testing Centres", () => {
+  it("sanitizes agent actions: drops scripts/URLs, mismatched screen/target, unauthorized IDs, and disallowed prefill keys", async () => {
+    const { sanitizeAgentActions } = await import("../agent.js");
+    const dirty: unknown[] = [
+      { type: "NAVIGATE", screenId: "evil_javascript_alert", url: "javascript:alert(1)" },
+      { type: "HIGHLIGHT_COMPONENT", screenId: "rentals", targetId: "soil_report_upload", instruction: "Mismatch" },
+      { type: "OPEN_REPORT", reportId: "report_other_user" },
+      { type: "OPEN_TRACKING", bookingId: "booking_other_user" },
+      {
+        type: "PREFILL_FORM",
+        screenId: "budget",
+        formId: "budget_plan",
+        values: {
+          expectedSaleableQuintals: 24,
+          arbitraryScript: "rm -rf /",
+        },
+      },
+      {
+        type: "APPLY_RENTAL_FILTER",
+        category: "tractor",
+        radiusKm: "10",
+      },
+      {
+        type: "NAVIGATE",
+        screenId: "soil_centres",
+        fieldId: "field_a",
+      },
+      {
+        type: "REQUEST_CONFIRMATION",
+        operation: "create_booking",
+        targetScreenId: "rentals",
+        summary: "Confirm tractor booking",
+        requiresExplicitConfirm: true,
+      },
+    ];
+
+    const result = sanitizeAgentActions(dirty, {
+      activeFieldId: "field_a",
+      authorizedReportIds: ["report_mine"],
+      authorizedBookingIds: ["booking_mine"],
+    });
+    const sanitized = result.actions;
+
+    assert.equal(sanitized.length, 3);
+    assert.ok(result.rejectedCount >= 5);
+    assert.equal(sanitized[0].type, "APPLY_RENTAL_FILTER");
+    assert.equal(sanitized[1].type, "NAVIGATE");
+    assert.equal(sanitized[2].type, "REQUEST_CONFIRMATION");
+
+    const prefillClean = sanitizeAgentActions(
+      [
+        {
+          type: "PREFILL_FORM",
+          screenId: "budget",
+          formId: "budget_plan",
+          values: { cropId: "soybean", season: "kharif" },
+        },
+      ],
+      { activeFieldId: "field_a" }
+    );
+    assert.equal(prefillClean.actions.length, 1);
+  });
+
+  it("drops stale cross-farm actions when fieldId does not match activeFieldId", async () => {
+    const { sanitizeAgentActions } = await import("../agent.js");
+    const result = sanitizeAgentActions(
+      [
+        { type: "NAVIGATE", screenId: "dashboard", fieldId: "field_old" },
+        { type: "NAVIGATE", screenId: "soil_centres", fieldId: "field_current" },
+      ],
+      { activeFieldId: "field_current" }
+    );
+    assert.equal(result.actions.length, 1);
+    assert.equal(result.actions[0].type, "NAVIGATE");
+    if (result.actions[0].type === "NAVIGATE") {
+      assert.equal(result.actions[0].screenId, "soil_centres");
+    }
+  });
+
+  it("finds nearby verified public Maharashtra soil testing centres sorted by straight-line distance", async () => {
+    const { findNearbySoilCentres, SOIL_SAMPLING_GUIDE } = await import("../../providers/soilCentres.js");
+    const withPin = findNearbySoilCentres({
+      type: "Point",
+      coordinates: [75.344, 19.728],
+    });
+    assert.equal(withPin.hasSavedPin, true);
+    assert.equal(withPin.centres.length, 3);
+    assert.ok(withPin.centres[0].distanceKm !== null);
+    assert.ok((withPin.centres[0].distanceKm ?? 999) <= (withPin.centres[1].distanceKm ?? 0));
+    assert.equal(withPin.officialShcPortal, "https://soilhealth.dac.gov.in/");
+    assert.equal(SOIL_SAMPLING_GUIDE["hi-IN"].length, 4);
+    assert.ok(SOIL_SAMPLING_GUIDE["hi-IN"][0].includes("मिट्टी") || SOIL_SAMPLING_GUIDE["hi-IN"][2].includes("मिट्टी"));
+
+    const noPin = findNearbySoilCentres(null);
+    assert.equal(noPin.hasSavedPin, false);
+    assert.equal(noPin.centres[0].distanceKm, null);
+  });
+});

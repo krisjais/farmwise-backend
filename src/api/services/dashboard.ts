@@ -415,28 +415,28 @@ export async function buildFieldDashboardSnapshot(
     status: soilDocsRes.status === "fulfilled" ? "ok" : "partial",
   };
 
-  // 3. Crop Comparison Section (up to 3 crops)
+  // 3. Crop Comparison Section (planned crop first, then approved district rules; never invent rules)
   const rules = (rulesRes.status === "fulfilled" ? rulesRes.value : []) as unknown as CropRule[];
-  const orderedCropIds = ["rice", "onion", "soybean"];
-  if (plannedCrop) {
-    const norm = plannedCrop.toLowerCase();
-    const matchIdx = orderedCropIds.findIndex((id) => norm.includes(id));
-    if (matchIdx > 0) {
-      const [picked] = orderedCropIds.splice(matchIdx, 1);
-      orderedCropIds.unshift(picked);
-    }
-  }
+  const districtRules = rules.filter((r) => r.districtCode === fieldInput.districtCode);
+  const orderedCropIds: string[] = [];
+  const addCropId = (id: string | undefined) => {
+    if (id && !orderedCropIds.includes(id)) orderedCropIds.push(id);
+  };
+  addCropId(normalizeCropId(plannedCrop));
+  for (const rule of districtRules.filter((r) => r.season === fieldInput.season)) addCropId(rule.cropId);
+  for (const rule of districtRules) addCropId(rule.cropId);
+  if (orderedCropIds.length === 0) for (const id of ["rice", "onion", "soybean"]) addCropId(id);
   const rawCropResults = orderedCropIds.slice(0, 3).map((cid) => evaluateCropForField(fieldInput, soilEvidenceItems, rules, cid));
   const cropCards = rawCropResults.map(summarizeCropCard);
   const cropsMeta: SectionMetadata = {
-    source: rules[0]?.sourceAttribution ?? "District Approved Crop Rules",
-    observedAt: rules[0]?.validUntil ?? null,
+    source: districtRules[0]?.sourceAttribution ?? "No approved crop rules for this district",
+    observedAt: districtRules[0]?.validUntil ?? null,
     forecastTime: null,
     validInterval: `${fieldInput.season} season`,
     retrievedAt: generatedAt,
     unit: "suitability",
     freshness: rulesRes.status === "fulfilled" ? "confirmed" : "unavailable",
-    isDemoData: isDemoEnvironment,
+    isDemoData: isDemoEnvironment && districtRules.length > 0,
     status: rulesRes.status === "fulfilled" ? "ok" : "unavailable",
   };
 

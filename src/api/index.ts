@@ -24,6 +24,7 @@ import { rentalsRouter } from "./routes/rentals.js";
 import { reportsRouter } from "./routes/reports.js";
 import { reviewRouter } from "./routes/review.js";
 import { trackingRouter } from "./routes/tracking.js";
+import { salesRouter } from "./routes/sales.js";
 
 const ERROR_WINDOW_SECONDS = 300;
 
@@ -97,6 +98,7 @@ export function createApp() {
   app.use("/api/v1", farmRouter);
   app.use("/api/v1", plansRouter);
   app.use("/api/v1", rentalsRouter);
+  app.use("/api/v1", salesRouter);
   app.use("/api/v1", trackingRouter);
   app.use("/api/v1", reportsRouter);
   app.use("/api/v1", reviewRouter);

@@ -1,7 +1,7 @@
 import crypto from "node:crypto";
 import { Router } from "express";
 import { z } from "zod";
-import { AskAssistantSchema } from "../../domain/index.js";
+import { AskAssistantSchema, sanitizeAgentActions } from "../../domain/index.js";
 import { col } from "../db.js";
 import { requireAuth } from "../middleware/auth.js";
 import { askFarmWiseAssistant, generateRuleBasedAnswer } from "../services/assistant.js";
@@ -48,6 +48,43 @@ assistantRouter.get("/assistant/status", requireAuth, async (req, res, next) => 
   }
 });
 
+assistantRouter.post("/assistant/validate-actions", requireAuth, async (req, res, next) => {
+  try {
+    const schema = z.object({
+      fieldId: z.string().trim().min(1).max(64),
+      actions: z.array(z.unknown()).max(12),
+    });
+    const parsed = schema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(422).json({
+        error: { code: "VALIDATION_ERROR", requestId: req.requestId, retryable: false, message: "fieldId and actions array are required." },
+      });
+      return;
+    }
+    const { fieldId, actions: rawActions } = parsed.data;
+    const field = await col("fields").findOne({ _id: fieldId as any, ownerId: req.user!.id });
+    if (!field) {
+      res.status(404).json({
+        error: { code: "NOT_FOUND", requestId: req.requestId, retryable: false, message: "Field not found." },
+      });
+      return;
+    }
+    const [reports, bookings] = await Promise.all([
+      col("soilReports").find({ ownerId: req.user!.id, fieldId }, { projection: { _id: 1 } }).toArray(),
+      col("bookings").find({ $or: [{ renterId: req.user!.id }, { ownerId: req.user!.id }] }, { projection: { _id: 1 } }).toArray(),
+    ]);
+    const result = sanitizeAgentActions(rawActions, {
+      activeFieldId: fieldId,
+      authorizedReportIds: new Set(reports.map((r) => String(r._id))),
+      authorizedBookingIds: new Set(bookings.map((b) => String(b._id))),
+    });
+    res.setHeader("Cache-Control", "private, no-store");
+    res.json(result);
+  } catch (err) {
+    next(err);
+  }
+});
+
 assistantRouter.post("/assistant/consent", requireAuth, async (req, res, next) => {
   try {
     const schema = z.object({ choice: z.enum(["external_ai", "local_only"]) });
@@ -63,6 +100,43 @@ assistantRouter.post("/assistant/consent", requireAuth, async (req, res, next) =
       { $set: { aiExternalConsent: parsed.data.choice, aiConsentUpdatedAt: new Date() } }
     );
     res.json({ ok: true, aiExternalConsent: parsed.data.choice });
+  } catch (err) {
+    next(err);
+  }
+});
+
+assistantRouter.post("/assistant/validate-actions", requireAuth, async (req, res, next) => {
+  try {
+    const schema = z.object({
+      fieldId: z.string().trim().min(1).max(64),
+      actions: z.array(z.unknown()).max(12),
+    });
+    const parsed = schema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(422).json({
+        error: { code: "VALIDATION_ERROR", requestId: req.requestId, retryable: false, message: "fieldId and actions array are required." },
+      });
+      return;
+    }
+    const { fieldId, actions: rawActions } = parsed.data;
+    const field = await col("fields").findOne({ _id: fieldId as any, ownerId: req.user!.id });
+    if (!field) {
+      res.status(404).json({
+        error: { code: "NOT_FOUND", requestId: req.requestId, retryable: false, message: "Field not found." },
+      });
+      return;
+    }
+    const [reports, bookings] = await Promise.all([
+      col("soilReports").find({ ownerId: req.user!.id, fieldId }, { projection: { _id: 1 } }).toArray(),
+      col("bookings").find({ $or: [{ renterId: req.user!.id }, { ownerId: req.user!.id }] }, { projection: { _id: 1 } }).toArray(),
+    ]);
+    const result = sanitizeAgentActions(rawActions, {
+      activeFieldId: fieldId,
+      authorizedReportIds: new Set(reports.map((r) => String(r._id))),
+      authorizedBookingIds: new Set(bookings.map((b) => String(b._id))),
+    });
+    res.setHeader("Cache-Control", "private, no-store");
+    res.json(result);
   } catch (err) {
     next(err);
   }
@@ -104,6 +178,43 @@ assistantRouter.get("/assistant/conversations", requireAuth, async (req, res, ne
   }
 });
 
+assistantRouter.post("/assistant/validate-actions", requireAuth, async (req, res, next) => {
+  try {
+    const schema = z.object({
+      fieldId: z.string().trim().min(1).max(64),
+      actions: z.array(z.unknown()).max(12),
+    });
+    const parsed = schema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(422).json({
+        error: { code: "VALIDATION_ERROR", requestId: req.requestId, retryable: false, message: "fieldId and actions array are required." },
+      });
+      return;
+    }
+    const { fieldId, actions: rawActions } = parsed.data;
+    const field = await col("fields").findOne({ _id: fieldId as any, ownerId: req.user!.id });
+    if (!field) {
+      res.status(404).json({
+        error: { code: "NOT_FOUND", requestId: req.requestId, retryable: false, message: "Field not found." },
+      });
+      return;
+    }
+    const [reports, bookings] = await Promise.all([
+      col("soilReports").find({ ownerId: req.user!.id, fieldId }, { projection: { _id: 1 } }).toArray(),
+      col("bookings").find({ $or: [{ renterId: req.user!.id }, { ownerId: req.user!.id }] }, { projection: { _id: 1 } }).toArray(),
+    ]);
+    const result = sanitizeAgentActions(rawActions, {
+      activeFieldId: fieldId,
+      authorizedReportIds: new Set(reports.map((r) => String(r._id))),
+      authorizedBookingIds: new Set(bookings.map((b) => String(b._id))),
+    });
+    res.setHeader("Cache-Control", "private, no-store");
+    res.json(result);
+  } catch (err) {
+    next(err);
+  }
+});
+
 assistantRouter.post("/assistant/ask", requireAuth, async (req, res, next) => {
   try {
     const rate = checkRateLimit(req.user!.id);
@@ -133,7 +244,7 @@ assistantRouter.post("/assistant/ask", requireAuth, async (req, res, next) => {
       return;
     }
 
-    const { message, language, fieldId, reportId, conversationId, dashboardVersion, mode } = parsed.data;
+    const { message, language, fieldId, reportId, conversationId, dashboardVersion, mode, interactionMode } = parsed.data;
 
     // 1. Verify field ownership
     const field = await col("fields").findOne({ _id: fieldId as any });
@@ -187,6 +298,13 @@ assistantRouter.post("/assistant/ask", requireAuth, async (req, res, next) => {
       .slice(-4)
       .map((m: any) => ({ role: m.role as "user" | "assistant", text: m.text as string }));
 
+    const [userReports, userBookings] = await Promise.all([
+      col("soilReports").find({ ownerId: req.user!.id, fieldId }, { projection: { _id: 1 } }).toArray(),
+      col("bookings").find({ $or: [{ renterId: req.user!.id }, { ownerId: req.user!.id }] }, { projection: { _id: 1 } }).toArray(),
+    ]);
+    const authorizedReportIds = new Set(userReports.map((r) => String(r._id)));
+    const authorizedBookingIds = new Set(userBookings.map((b) => String(b._id)));
+
     // 4. Generate answer via Gemini or rule-based verified summary
     let result;
     try {
@@ -194,9 +312,12 @@ assistantRouter.post("/assistant/ask", requireAuth, async (req, res, next) => {
         message,
         preferredLocale: language ?? req.user!.locale,
         mode,
+        interactionMode,
         snapshot,
         userId: req.user!.id,
         reportId: reportId ?? null,
+        authorizedReportIds,
+        authorizedBookingIds,
         recentMessages: recentForPrompt,
       });
     } catch {
@@ -235,6 +356,8 @@ assistantRouter.post("/assistant/ask", requireAuth, async (req, res, next) => {
       followUpQuestion: result.followUpQuestion,
       action: result.action,
       providerMode: result.providerMode,
+      interactionMode: result.interactionMode ?? interactionMode,
+      agentActions: result.agentActions ?? [],
       fieldName: snapshot.field.name,
       villageName: snapshot.field.villageName,
       createdAt: new Date(now.getTime() + 1).toISOString(),
@@ -268,6 +391,43 @@ assistantRouter.post("/assistant/ask", requireAuth, async (req, res, next) => {
       snapshotUpdated,
       refreshedDashboard: snapshotUpdated ? snapshot : null,
     });
+  } catch (err) {
+    next(err);
+  }
+});
+
+assistantRouter.post("/assistant/validate-actions", requireAuth, async (req, res, next) => {
+  try {
+    const schema = z.object({
+      fieldId: z.string().trim().min(1).max(64),
+      actions: z.array(z.unknown()).max(12),
+    });
+    const parsed = schema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(422).json({
+        error: { code: "VALIDATION_ERROR", requestId: req.requestId, retryable: false, message: "fieldId and actions array are required." },
+      });
+      return;
+    }
+    const { fieldId, actions: rawActions } = parsed.data;
+    const field = await col("fields").findOne({ _id: fieldId as any, ownerId: req.user!.id });
+    if (!field) {
+      res.status(404).json({
+        error: { code: "NOT_FOUND", requestId: req.requestId, retryable: false, message: "Field not found." },
+      });
+      return;
+    }
+    const [reports, bookings] = await Promise.all([
+      col("soilReports").find({ ownerId: req.user!.id, fieldId }, { projection: { _id: 1 } }).toArray(),
+      col("bookings").find({ $or: [{ renterId: req.user!.id }, { ownerId: req.user!.id }] }, { projection: { _id: 1 } }).toArray(),
+    ]);
+    const result = sanitizeAgentActions(rawActions, {
+      activeFieldId: fieldId,
+      authorizedReportIds: new Set(reports.map((r) => String(r._id))),
+      authorizedBookingIds: new Set(bookings.map((b) => String(b._id))),
+    });
+    res.setHeader("Cache-Control", "private, no-store");
+    res.json(result);
   } catch (err) {
     next(err);
   }

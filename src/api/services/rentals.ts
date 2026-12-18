@@ -23,7 +23,19 @@ export function rentalDates(start: unknown, end: unknown): string[] | null {
 }
 
 export function getRentalField(field: Document) {
-  return { id: String(field._id), name: String(field.name ?? ""), coordinates: readCoordinates(field.privatePoint) };
+  const saved = readCoordinates(field.privatePoint) ?? readCoordinates(field.coordinates);
+  const village = field.villageCode ? getVillageByCode(String(field.villageCode)) : undefined;
+  const villageCoords: Coordinates | null = village ? [village.centroid.lon, village.centroid.lat] : null;
+  return { id: String(field._id), name: String(field.name ?? ""), coordinates: saved ?? villageCoords };
+}
+
+export function getRentalFieldMeta(field: Document) {
+  const saved = readCoordinates(field.privatePoint) ?? readCoordinates(field.coordinates);
+  const village = field.villageCode ? getVillageByCode(String(field.villageCode)) : undefined;
+  return {
+    hasSavedPin: Boolean(saved),
+    villageName: village?.nameEn ?? null,
+  };
 }
 
 type RentalField = ReturnType<typeof getRentalField>;
@@ -43,6 +55,7 @@ export function rentalExpenseLine(booking: Document): CostLine {
 
 export interface DiscoveryOptions {
   field?: RentalField;
+  fieldMeta?: { hasSavedPin: boolean; villageName: string | null };
   category?: string;
   includeHeldFor?: string;
   radiusKm?: number;
@@ -57,7 +70,7 @@ export function rentalSearchFromMessage(message: string): Pick<DiscoveryOptions,
   if (!/equip|rental|rent|tractor|pipe|pump|generator|kiraya|भाड|किराया|उपकरण|पंप|अवजार/i.test(message)) return undefined;
   const category = /pump|पंप/i.test(message) ? "pump" : /pipe|पाईप|पाइप/i.test(message) ? "pipes"
     : /tractor|ट्रैक्टर|ट्रॅक्टर/i.test(message) ? "tractor" : /generator|जनरेटर/i.test(message) ? "generator" : undefined;
-  const radius = message.match(/\b(10|15|25|50)\s*(?:km\b|किमी)/i);
+  const radius = message.match(/\b(5|10|15|25|50)\s*(?:km\b|किमी)/i);
   const dates = message.match(/\d{4}-\d{2}-\d{2}/g);
   const maxPrice = message.match(/(?:under|below|up to|max(?:imum)?)\s*(?:₹|rs\.?|inr)?\s*([\d,]+(?:\.\d{1,2})?)/i);
   return {
@@ -114,8 +127,8 @@ export async function discoverRentals(options: DiscoveryOptions = {}) {
   const origin = options.field?.coordinates;
   const radiusKm = options.radiusKm ?? DEFAULT_RENTAL_RADIUS_KM;
   const query: Document = options.includeHeldFor
-    ? { $or: [{ moderationState: "published" }, { ownerId: options.includeHeldFor }] }
-    : { moderationState: "published" };
+    ? { listingType: { $ne: "sale" }, $or: [{ moderationState: "published" }, { ownerId: options.includeHeldFor }] }
+    : { listingType: { $ne: "sale" }, moderationState: "published" };
   if (options.category && options.category !== "all") query.category = options.category;
 
   let docs: Document[];
@@ -195,7 +208,12 @@ export async function discoverRentals(options: DiscoveryOptions = {}) {
       ? rows.filter((row) => row.ownerId === options.includeHeldFor && !row.publicLocation).length : undefined,
     referenceField: options.field ? {
       ...options.field, distanceKind: origin ? "straight_line_km" : null,
-      locationKind: origin ? "farmland_pin" : "missing_farm_pin",
+      locationKind: origin
+        ? options.fieldMeta?.hasSavedPin === false
+          ? "village_centroid"
+          : "farmland_pin"
+        : "missing_farm_pin",
+      ...(options.fieldMeta?.villageName ? { villageName: options.fieldMeta.villageName } : {}),
     } : null,
     radiusKm: origin ? radiusKm : null,
   };

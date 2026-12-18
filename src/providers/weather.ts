@@ -216,8 +216,9 @@ export async function fetchSevenDayWeather(
     const expired = nowMs > Date.parse(cached.data.validUntil);
     return {
       ...cached.data,
+      sourceStatus: "cached",
       expired,
-      freshness: expired ? "expired" : cached.data.freshness,
+      freshness: expired ? "expired" : "cached",
     };
   }
 

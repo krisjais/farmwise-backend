@@ -15,8 +15,11 @@ import {
 import {
   fetchMandiPrices,
   fetchSevenDayWeather,
+  fetchSoilProfile,
   getVillageByCode,
-  lookupSoilGridsPh,
+  isValidCoordinatePair,
+  LOCATION_DIRECTORY_RELEASE_DATE,
+  normalizeCropId,
   resolveMaharashtraLocation,
   searchVillages,
 } from "../../providers/index.js";
@@ -30,7 +33,7 @@ farmRouter.get("/locations", (req, res) => {
   const query = typeof req.query.q === "string" ? req.query.q : undefined;
   const talukaCode = typeof req.query.talukaCode === "string" ? req.query.talukaCode : undefined;
   const villages = searchVillages(query, talukaCode);
-  res.json({ villages, directoryReleaseDate: "2026-11-01" });
+  res.json({ villages, directoryReleaseDate: LOCATION_DIRECTORY_RELEASE_DATE });
 });
 
 farmRouter.post("/locations/resolve", (req, res) => {
@@ -126,8 +129,8 @@ farmRouter.post("/fields", requireAuth, async (req, res, next) => {
     };
     await col("fields").insertOne(doc as any);
 
-    // Attach SoilGrids map estimate if coordinates are available
-    const raster = lookupSoilGridsPh(lat, lon);
+    // Attach SoilGrids map estimate if coordinates are available (live with honest fallback)
+    const raster = await fetchSoilProfile(lat, lon);
     if (raster.value !== null) {
       await col("soilEvidence").insertOne({
         _id: `se_${crypto.randomBytes(6).toString("hex")}`,
@@ -183,6 +186,9 @@ farmRouter.patch("/fields/:id", requireAuth, async (req, res, next) => {
     }
 
     const expectedVersion = Number(parsed.data.version ?? field.version);
+    const villageChanged = Boolean(parsed.data.villageCode && parsed.data.villageCode !== String(field.villageCode));
+    const pointSupplied = parsed.data.savePin === true && Boolean(parsed.data.point);
+    const pointChanged = pointSupplied || parsed.data.forgetLocation === true || parsed.data.savePin === false;
     const updates: Record<string, unknown> = { updatedAt: new Date() };
     if (parsed.data.name) updates.name = parsed.data.name;
     if (parsed.data.villageCode) {
@@ -208,13 +214,17 @@ farmRouter.patch("/fields/:id", requireAuth, async (req, res, next) => {
 
     if (parsed.data.forgetLocation) {
       updates.privatePoint = null;
-    } else if (parsed.data.savePin === true && parsed.data.point) {
+    } else if (pointSupplied) {
       updates.privatePoint = {
         type: "Point",
-        coordinates: [parsed.data.point.lon, parsed.data.point.lat],
-        accuracyM: parsed.data.point.accuracyM ?? null,
+        coordinates: [parsed.data.point!.lon, parsed.data.point!.lat],
+        accuracyM: parsed.data.point!.accuracyM ?? null,
       };
     } else if (parsed.data.savePin === false) {
+      updates.privatePoint = null;
+    }
+    // A saved pin belongs to the old village. Clear it when only the village changes.
+    if (villageChanged && !pointSupplied) {
       updates.privatePoint = null;
     }
 
@@ -228,18 +238,48 @@ farmRouter.patch("/fields/:id", requireAuth, async (req, res, next) => {
       return;
     }
 
-    // Invalidate linked financial plans when field area, crop, season, water, or drainage changes
+    // Invalidate linked financial plans when field area, crop, season, water, drainage, or location changes
     if (
       updates.areaAcres !== undefined ||
       updates.plannedCrop !== undefined ||
       updates.season !== undefined ||
       updates.waterReliability !== undefined ||
-      updates.drainage !== undefined
+      updates.drainage !== undefined ||
+      villageChanged ||
+      pointChanged
     ) {
       await col("plans").updateMany(
         { fieldId: String(result._id), ownerId: req.user!.id },
         { $set: { needsRefresh: true, updatedAt: new Date() } }
       );
+    }
+
+    // Refresh the map estimate so the old location's soil estimate is never shown as current.
+    if (villageChanged || pointChanged) {
+      await col("soilEvidence").deleteMany({ fieldId: String(result._id), sourceKind: "map_estimate" });
+      const newVillage = getVillageByCode(String(result.villageCode));
+      const newCoords = result.privatePoint?.coordinates as [number, number] | undefined;
+      const newLat = newCoords ? newCoords[1] : newVillage?.centroid.lat;
+      const newLon = newCoords ? newCoords[0] : newVillage?.centroid.lon;
+      if (newLat !== undefined && newLon !== undefined) {
+        const raster = await fetchSoilProfile(newLat, newLon, { forceRefresh: true });
+        if (raster.status === "OK" && raster.value !== null) {
+          await col("soilEvidence").insertOne({
+            _id: `se_${crypto.randomBytes(6).toString("hex")}`,
+            fieldId: String(result._id),
+            property: "ph_water",
+            value: raster.value,
+            unit: "pH",
+            depthCm: raster.depthCm,
+            sourceKind: "map_estimate",
+            sourceName: raster.datasetVersion,
+            observedAt: raster.retrievedAt.slice(0, 10),
+            resolutionM: raster.resolutionM,
+            uncertainty: raster.uncertainty,
+            confirmedByFarmer: false,
+          } as any);
+        }
+      }
     }
     res.json({
       field: {
@@ -316,7 +356,7 @@ farmRouter.post("/fields/:id/preview-edit", requireAuth, async (req, res, next) 
     const coords = field.privatePoint?.coordinates as [number, number] | undefined;
     const lat = coords ? coords[1] : village?.centroid.lat ?? 19.95;
     const lon = coords ? coords[0] : village?.centroid.lon ?? 75.30;
-    const mapEst = lookupSoilGridsPh(lat, lon);
+    const mapEst = await fetchSoilProfile(lat, lon);
     if (mapEst.status === "OK" && mapEst.value !== null) {
       soilEvidence.push({
         id: "runtime_soilgrids_est",
@@ -344,7 +384,13 @@ farmRouter.post("/fields/:id/preview-edit", requireAuth, async (req, res, next) 
       areaHectares: Number(field.areaHectares),
     };
 
-    const previewCrops = ["rice", "onion", "soybean"].map((cid) =>
+    const previewIds: string[] = [];
+    const addPreview = (id: string | undefined) => { if (id && !previewIds.includes(id)) previewIds.push(id); };
+    addPreview(normalizeCropId(parsed.data.plannedCrop ?? field.plannedCrop));
+    for (const r of rules.filter((r) => r.districtCode === baseField.districtCode && r.season === baseField.season)) addPreview(r.cropId);
+    for (const r of rules.filter((r) => r.districtCode === baseField.districtCode)) addPreview(r.cropId);
+    if (previewIds.length === 0) for (const id of ["rice", "onion", "soybean"]) addPreview(id);
+    const previewCrops = previewIds.slice(0, 3).map((cid) =>
       evaluateCropForField(baseField, soilEvidence, rules, cid)
     );
     res.json({
@@ -368,7 +414,7 @@ farmRouter.get("/fields/:fieldId/dashboard", requireAuth, async (req, res, next)
       res.status(404).json({ error: { code: "NOT_FOUND", requestId: req.requestId, retryable: false, message: "Field not found." } });
       return;
     }
-    const refreshWeather = req.query.refresh === "true";
+    const refreshWeather = req.query.refresh === "true" || req.query.refreshWeather === "true" || req.query.refreshWeather === "1";
     const snapshot = await buildFieldDashboardSnapshot(req.user!.id, field, { refreshWeather });
     res.setHeader("Cache-Control", "private, no-store");
     res.json(snapshot);
@@ -399,7 +445,7 @@ farmRouter.get("/fields/:id/soil", requireAuth, async (req, res, next) => {
     const coords = field.privatePoint?.coordinates as [number, number] | undefined;
     const lat = coords ? coords[1] : village?.centroid.lat ?? 19.95;
     const lon = coords ? coords[0] : village?.centroid.lon ?? 75.30;
-    const mapLookup = lookupSoilGridsPh(lat, lon);
+    const mapLookup = await fetchSoilProfile(lat, lon);
 
     res.json({
       fieldId: String(field._id),
@@ -444,11 +490,39 @@ farmRouter.post("/fields/:id/soil-tests", requireAuth, async (req, res, next) =>
   }
 });
 
-farmRouter.get("/weather", async (req, res) => {
-  const villageCode = typeof req.query.villageCode === "string" ? req.query.villageCode : "548101";
-  const village = getVillageByCode(villageCode) ?? getVillageByCode("548101")!;
-  const forecast = await fetchSevenDayWeather(village.centroid.lat, village.centroid.lon, `${village.nameEn}, ${village.districtNameEn}`);
-  res.json(forecast);
+farmRouter.get("/weather", async (req, res, next) => {
+  try {
+    const hasLatLon = typeof req.query.lat === "string" || typeof req.query.lon === "string";
+    if (hasLatLon) {
+      const lat = Number(req.query.lat);
+      const lon = Number(req.query.lon);
+      if (!isValidCoordinatePair(lat, lon)) {
+        res.status(422).json({ error: { code: "VALIDATION_ERROR", requestId: req.requestId, retryable: false, message: "Invalid latitude or longitude." } });
+        return;
+      }
+      const resolved = resolveMaharashtraLocation(lat, lon);
+      if (!resolved.valid) {
+        res.status(422).json({ error: { code: "OUT_OF_PILOT_REGION", requestId: req.requestId, retryable: false, message: "Coordinates are outside the Maharashtra directory area." } });
+        return;
+      }
+      const nearest = resolved.candidates[0];
+      const areaLabel = nearest && nearest.distanceKm <= 100
+        ? `${nearest.nameEn}, ${nearest.districtNameEn}`
+        : `${lat.toFixed(2)}°N, ${lon.toFixed(2)}°E`;
+      res.json(await fetchSevenDayWeather(lat, lon, areaLabel));
+      return;
+    }
+    const villageCode = typeof req.query.villageCode === "string" ? req.query.villageCode : "548101";
+    const village = getVillageByCode(villageCode);
+    if (!village) {
+      res.status(404).json({ error: { code: "INVALID_VILLAGE", requestId: req.requestId, retryable: false, message: "Unknown village code. Choose a location from the directory." } });
+      return;
+    }
+    const forecast = await fetchSevenDayWeather(village.centroid.lat, village.centroid.lon, `${village.nameEn}, ${village.districtNameEn}`);
+    res.json(forecast);
+  } catch (err) {
+    next(err);
+  }
 });
 
 farmRouter.get("/markets/prices", async (req, res, next) => {

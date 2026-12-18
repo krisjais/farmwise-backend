@@ -1053,3 +1053,214 @@ it("uses one hyperlocal price through discovery, quotes, booking, slot races and
     await db.dropDatabase();
   }
 });
+
+describe("Phase 5 Agentic MOTI API & Soil Testing Centre Discovery", {
+  skip: mongoTestUri ? false : "Set FARMWISE_TEST_MONGODB_URI to run the MongoDB integration test.",
+}, () => {
+  it("plans safe validated agent actions, rejects cross-user access, and serves verified Maharashtra soil centres", async (t) => {
+    const uri = new URL(mongoTestUri!);
+    uri.pathname = `/farmwise_test_${randomUUID().replaceAll("-", "")}`;
+    process.env.APP_MODE = "demo";
+    process.env.MONGODB_DEMO_URI = uri.toString();
+
+    const { connectDb, closeDb } = await import("../db.js");
+    t.after(closeDb);
+    const { db } = await connectDb();
+    try {
+      await db.collection<Document & { _id: string }>("users").insertMany([
+        { _id: "u_meera", name: "Farmer A", contact: "farmera@example.test", roles: ["farmer"], isDemo: true, locale: "hi-IN" },
+        { _id: "u_kiran", name: "Farmer B", contact: "farmerb@example.test", roles: ["farmer"], isDemo: true, locale: "en-IN" },
+      ]);
+      const api = await startTestApi(t);
+      const cookieA = await signIn(api, "u_meera");
+      const cookieB = await signIn(api, "u_kiran");
+
+      const fieldARes = await fetch(`${api}/fields`, {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          cookie: cookieA,
+          "idempotency-key": "agent-field-a",
+        },
+        body: JSON.stringify({
+          name: "Bidkin Agent Plot",
+          villageCode: "548101",
+          area: 2,
+          areaUnit: "acre",
+          season: "kharif",
+          waterSource: "borewell",
+          waterReliability: "moderate",
+          drainage: "moderate",
+          plannedCrop: "soybean",
+          savePin: true,
+          point: { lat: 19.728, lon: 75.344 },
+        }),
+      });
+      assert.equal(fieldARes.status, 201);
+      const { field: fieldA } = (await fieldARes.json()) as { field: { id: string } };
+
+      const fieldBRes = await fetch(`${api}/fields`, {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          cookie: cookieB,
+          "idempotency-key": "agent-field-b",
+        },
+        body: JSON.stringify({
+          name: "Farmer B Private Plot",
+          villageCode: "548101",
+          area: 1,
+          areaUnit: "acre",
+          season: "kharif",
+          waterSource: "monsoon",
+          waterReliability: "rainfed_only",
+          drainage: "well_drained",
+          plannedCrop: "cotton",
+          savePin: true,
+          point: { lat: 19.728, lon: 75.344 },
+        }),
+      });
+      assert.equal(fieldBRes.status, 201);
+      const { field: fieldB } = (await fieldBRes.json()) as { field: { id: string } };
+
+      // 1. Soil Testing Centre endpoints (public + field-scoped + cross-user 404)
+      const pubCentresRes = await fetch(`${api}/soil-centres/public?villageCode=invalid`);
+      assert.equal(pubCentresRes.status, 200);
+      const pubCentres = (await pubCentresRes.json()) as {
+        hasSavedPin: boolean;
+        officialShcPortal: string;
+        centres: Array<{ id: string }>;
+      };
+      assert.equal(pubCentres.hasSavedPin, false);
+      assert.equal(pubCentres.officialShcPortal, "https://soilhealth.dac.gov.in/");
+      assert.ok(pubCentres.centres.length >= 3);
+
+      const authCentresRes = await fetch(
+        `${api}/soil-centres?fieldId=${encodeURIComponent(fieldA.id)}`,
+        { headers: { cookie: cookieA } }
+      );
+      assert.equal(authCentresRes.status, 200);
+      const authCentres = (await authCentresRes.json()) as {
+        hasSavedPin: boolean;
+        centres: Array<{ distanceKm: number | null }>;
+      };
+      assert.equal(authCentres.hasSavedPin, true);
+      assert.ok(authCentres.centres[0].distanceKm !== null);
+
+      const crossCentresRes = await fetch(
+        `${api}/soil-centres?fieldId=${encodeURIComponent(fieldB.id)}`,
+        { headers: { cookie: cookieA } }
+      );
+      assert.equal(crossCentresRes.status, 404);
+
+      const askAgent = async (message: string, interactionMode: "agent" | "assistant" = "agent") => {
+        const res = await fetch(`${api}/assistant/ask`, {
+          method: "POST",
+          headers: { "content-type": "application/json", cookie: cookieA },
+          body: JSON.stringify({
+            fieldId: fieldA.id,
+            message,
+            language: "hi-IN",
+            mode: "local_summary",
+            interactionMode,
+          }),
+        });
+        assert.equal(res.status, 200);
+        return (await res.json()) as {
+          turn: {
+            interactionMode: string;
+            agentActions: Array<{ type: string; screenId?: string; category?: string; radiusKm?: string; locale?: string; operation?: string }>;
+          };
+        };
+      };
+
+      // 2. Soil testing navigation intent
+      const soilCmd = await askAgent("Mujhe mitti test karwani hai");
+      assert.equal(soilCmd.turn.interactionMode, "agent");
+      assert.ok(soilCmd.turn.agentActions.some((a) => a.type === "NAVIGATE" && a.screenId === "soil_centres"));
+
+      // 3. 10 km tractor rental intent
+      const tractorCmd = await askAgent("Mere khet ke 10 km andar tractor dikhao");
+      assert.ok(tractorCmd.turn.agentActions.some((a) => a.type === "NAVIGATE" && a.screenId === "rentals"));
+      assert.ok(
+        tractorCmd.turn.agentActions.some(
+          (a) => a.type === "APPLY_RENTAL_FILTER" && a.category === "tractor" && a.radiusKm === "10"
+        )
+      );
+
+      // 4. Language switch command
+      const langCmd = await askAgent("Hindi mein badlo");
+      assert.ok(langCmd.turn.agentActions.some((a) => a.type === "CHANGE_LANGUAGE" && a.locale === "hi-IN"));
+
+      // 5. Mutating action confirmation gate (no silent booking)
+      const bookCmd = await askAgent("Book tractor for tomorrow");
+      assert.ok(
+        bookCmd.turn.agentActions.some(
+          (a) => a.type === "REQUEST_CONFIRMATION" && a.operation === "create_booking"
+        )
+      );
+
+      // 6. Assistant mode omits automatic UI navigation actions
+      const assistantRes = await askAgent("Mujhe mitti test karwani hai", "assistant");
+      assert.equal(assistantRes.turn.interactionMode, "assistant");
+      assert.equal(assistantRes.turn.agentActions.length, 0);
+
+      // 7. /assistant/validate-actions strips unauthorized & malicious payloads
+      const validateRes = await fetch(`${api}/assistant/validate-actions`, {
+        method: "POST",
+        headers: { "content-type": "application/json", cookie: cookieA },
+        body: JSON.stringify({
+          fieldId: fieldA.id,
+          actions: [
+            { type: "NAVIGATE", screenId: "evil_script", url: "javascript:alert(1)" },
+            { type: "OPEN_TRACKING", bookingId: "unauthorized_booking_id" },
+            { type: "NAVIGATE", screenId: "soil_centres", fieldId: fieldA.id },
+          ],
+        }),
+      });
+      assert.equal(validateRes.status, 200);
+      const validated = (await validateRes.json()) as {
+        actions: Array<{ type: string; screenId?: string }>;
+      };
+      assert.equal(validated.actions.length, 1);
+      assert.equal(validated.actions[0].screenId, "soil_centres");
+
+      const crossValidateRes = await fetch(`${api}/assistant/validate-actions`, {
+        method: "POST",
+        headers: { "content-type": "application/json", cookie: cookieA },
+        body: JSON.stringify({ fieldId: fieldB.id, actions: [] }),
+      });
+      assert.equal(crossValidateRes.status, 404);
+
+      // 8. Publishing a sale listing must never break /assets rental discovery and radiusKm=5 works
+      const saleCreateRes = await fetch(`${api}/sales`, {
+        method: "POST",
+        headers: { "content-type": "application/json", cookie: cookieA },
+        body: JSON.stringify({
+          title: "Used Power Sprayer",
+          category: "sprayer",
+          condition: "good",
+          description: "Well maintained power sprayer used for two seasons.",
+          pricePaise: 1200000,
+          negotiable: true,
+          villageCode: "548101",
+          transportModes: ["self_pickup"],
+        }),
+      });
+      assert.equal(saleCreateRes.status, 201);
+      const createdSale = (await saleCreateRes.json()) as { listing: { id: string } };
+
+      for (const rKm of [5, 10]) {
+        const rentalRes = await fetch(
+          `${api}/assets?fieldId=${encodeURIComponent(fieldA.id)}&radiusKm=${rKm}`,
+          { headers: { cookie: cookieA } }
+        );
+        assert.equal(rentalRes.status, 200);
+        const rentalBody = (await rentalRes.json()) as { assets: Array<{ id: string }> };
+        assert.ok(!rentalBody.assets.some((a) => a.id === createdSale.listing.id));
+      }
+    } finally {
+      await db.dropDatabase();
+    }
+  });
+});
