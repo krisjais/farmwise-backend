@@ -15,6 +15,7 @@
     "start:worker": "node dist/worker/index.js",
     "preseed": "npm run db:start",
     "seed": "tsx src/api/seed.ts",
+    "admin:bootstrap": "node dist/api/bootstrapAdmin.js",
     "typecheck": "tsc -p tsconfig.json --noEmit",
     "test": "tsx --test src/domain/__tests__/domain.test.ts src/domain/__tests__/domain-coverage.test.ts src/providers/__tests__/providers.test.ts src/api/__tests__/services.test.ts src/api/__tests__/api.test.ts src/api/__tests__/api-coverage.test.ts"
   },

@@ -1,7 +1,61 @@
+import fs from "node:fs";
+import path from "node:path";
 import { connectDb, closeDb } from "./db.js";
 import { hashPassword } from "./middleware/auth.js";
 import type { CropRule } from "../domain/index.js";
 import { PILOT_VILLAGES } from "../providers/index.js";
+
+const mergeDemoData = process.argv.includes("--merge-demo");
+
+for (const envPath of [path.resolve(process.cwd(), ".env"), path.resolve(process.cwd(), "backend/.env")]) {
+  if (fs.existsSync(envPath) && typeof process.loadEnvFile === "function") {
+    process.loadEnvFile(envPath);
+    break;
+  }
+}
+
+async function writeSeedDocs(
+  collectionName: string,
+  docs: Record<string, any>[],
+  options: { uniqueByRuleVersion?: boolean; insertOnly?: boolean } = {}
+): Promise<void> {
+  const collection = (await connectDb()).db.collection(collectionName);
+  if (!mergeDemoData) {
+    await collection.insertMany(docs);
+    return;
+  }
+
+  if (!docs.length) return;
+  const operations = [];
+  for (const doc of docs) {
+    const { _id, ...fields } = doc;
+    const filter = options.uniqueByRuleVersion
+      ? { ruleKey: doc.ruleKey, version: doc.version }
+      : { _id };
+    const existing = await collection.findOne(filter);
+    if (existing && collectionName === "villages") {
+      continue;
+    }
+    if (existing && collectionName === "users") {
+      const matchesDemoAccount = existing._id === _id && existing.isDemo === true;
+      if (!matchesDemoAccount) {
+        throw new Error(`Cannot merge demo account ${String(doc.email)}: a non-demo account already uses its ID or contact.`);
+      }
+    } else if (existing && existing.isDemoData !== true) {
+      throw new Error(`Cannot merge demo ${collectionName} record ${String(_id)}: an existing non-demo record conflicts.`);
+    }
+    operations.push({
+      updateOne: {
+        filter,
+        update: options.insertOnly
+          ? { $setOnInsert: { _id, ...fields } }
+          : { $set: fields, $setOnInsert: { _id } },
+        upsert: true,
+      },
+    });
+  }
+  if (operations.length) await collection.bulkWrite(operations);
+}
 
 export async function seedDatabase(): Promise<void> {
   const { db } = await connectDb();
@@ -25,8 +79,10 @@ export async function seedDatabase(): Promise<void> {
     "jobs",
     "audit",
   ];
-  for (const name of collections) {
-    await db.collection(name).deleteMany({});
+  if (!mergeDemoData) {
+    for (const name of collections) {
+      await db.collection(name).deleteMany({});
+    }
   }
 
   // 1. Seed Demo Users (isolated demo identities with password login support)
@@ -89,21 +145,23 @@ export async function seedDatabase(): Promise<void> {
       createdAt: new Date(),
     },
   ];
-  await db.collection("users").insertMany(users as any[]);
+  await writeSeedDocs("users", users as any[]);
 
   // 2. Seed LGD Villages
-  await db.collection("villages").insertMany(
+  await writeSeedDocs("villages",
     PILOT_VILLAGES.map((v) => ({
       _id: v.villageCode,
       ...v,
       location: { type: "Point", coordinates: [v.centroid.lon, v.centroid.lat] },
-    })) as any[]
+    })) as any[],
+    { insertOnly: mergeDemoData }
   );
 
   // 3. Seed Meera's 2-acre Field & Kiran's Field
-  await db.collection("fields").insertMany([
+  await writeSeedDocs("fields", [
     {
       _id: "f_meera_1",
+      isDemoData: true,
       ownerId: "u_meera",
       name: "South Bund Plot (2 Acres)",
       villageCode: "548101",
@@ -123,6 +181,7 @@ export async function seedDatabase(): Promise<void> {
     },
     {
       _id: "f_kiran_1",
+      isDemoData: true,
       ownerId: "u_kiran",
       name: "East Well Plot (3 Acres)",
       villageCode: "548201",
@@ -143,9 +202,10 @@ export async function seedDatabase(): Promise<void> {
   ] as any[]);
 
   // 4. Seed Soil Evidence (distinct map estimate vs field report)
-  await db.collection("soilEvidence").insertMany([
+  await writeSeedDocs("soilEvidence", [
     {
       _id: "se_meera_map",
+      isDemoData: true,
       fieldId: "f_meera_1",
       property: "ph_water",
       value: 7.0,
@@ -164,6 +224,7 @@ export async function seedDatabase(): Promise<void> {
   const rules: Array<CropRule & { _id: string; status: string }> = [
     {
       _id: "rule_rice_kharif_v1",
+      isDemoData: true,
       ruleKey: "aurangabad_rice_kharif",
       version: "1.0.0",
       districtCode: "MH-AUR",
@@ -190,6 +251,7 @@ export async function seedDatabase(): Promise<void> {
     },
     {
       _id: "rule_onion_kharif_v1",
+      isDemoData: true,
       ruleKey: "aurangabad_onion_kharif",
       version: "1.0.0",
       districtCode: "MH-AUR",
@@ -216,6 +278,7 @@ export async function seedDatabase(): Promise<void> {
     },
     {
       _id: "rule_soybean_kharif_v1",
+      isDemoData: true,
       ruleKey: "aurangabad_soybean_kharif",
       version: "1.0.0",
       districtCode: "MH-AUR",
@@ -241,12 +304,13 @@ export async function seedDatabase(): Promise<void> {
       },
     },
   ];
-  await db.collection("cropRules").insertMany(rules as any[]);
+  await writeSeedDocs("cropRules", rules as any[], { uniqueByRuleVersion: true });
 
   // 6. Seed Meera's Saved Budget Plan (₹29,700 other + ₹500 pipe estimate = ₹30,200)
-  await db.collection("plans").insertMany([
+  await writeSeedDocs("plans", [
     {
       _id: "plan_meera_rice",
+      isDemoData: true,
       ownerId: "u_meera",
       fieldId: "f_meera_1",
       cropId: "rice",
@@ -269,6 +333,7 @@ export async function seedDatabase(): Promise<void> {
     },
     {
       _id: "plan_kiran_rice",
+      isDemoData: true,
       ownerId: "u_kiran",
       fieldId: "f_kiran_1",
       cropId: "rice",
@@ -290,9 +355,10 @@ export async function seedDatabase(): Promise<void> {
 
   // 7. Seed Equipment Assets & Local Benchmark Quotes
   const nowIso = new Date().toISOString();
-  await db.collection("assets").insertMany([
+  await writeSeedDocs("assets", [
     {
       _id: "asset_pipes_100m",
+      isDemoData: true,
       ownerId: "u_suresh",
       ownerName: "Suresh Patil",
       title: "100m HDPE Irrigation Pipe Set (63 mm)",
@@ -344,6 +410,7 @@ export async function seedDatabase(): Promise<void> {
     },
     {
       _id: "asset_pump_5hp",
+      isDemoData: true,
       ownerId: "u_suresh",
       ownerName: "Suresh Patil",
       title: "5 HP Portable Diesel Water Pump",
@@ -394,6 +461,7 @@ export async function seedDatabase(): Promise<void> {
     },
     {
       _id: "asset_tractor_rotavator",
+      isDemoData: true,
       ownerId: "u_suresh",
       ownerName: "Suresh Patil",
       title: "35 HP Tractor + 5ft Rotavator",
@@ -444,6 +512,7 @@ export async function seedDatabase(): Promise<void> {
     },
     {
       _id: "asset_pipes_held",
+      isDemoData: true,
       ownerId: "u_suresh",
       ownerName: "Suresh Patil",
       title: "100m Pipe Set (High Delivery Fee — Held)",
@@ -494,7 +563,9 @@ export async function seedDatabase(): Promise<void> {
     },
   ] as any[]);
 
-  console.log("FarmWise demo database seeded successfully.");
+  console.log(mergeDemoData
+    ? "FarmWise demo data merged without deleting existing records."
+    : "FarmWise demo database seeded successfully.");
 }
 
 if (import.meta.url === `file://${process.argv[1]}` || process.argv[1]?.endsWith("seed.ts")) {
