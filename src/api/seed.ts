@@ -360,7 +360,7 @@ export async function seedDatabase(): Promise<void> {
         { id: "labour", category: "labour", label: "Transplanting & weeding labour", amountPaise: 1450000, active: true },
         { id: "inputs", category: "inputs", label: "Fertiliser & micronutrients", amountPaise: 680000, active: true },
         { id: "transport", category: "transport", label: "Mandi transport & bags", amountPaise: 420000, active: true },
-        { id: "pipe_est", category: "equipment_estimate", label: "Irrigation pipe hire (estimated)", amountPaise: 50000, active: true },
+        { id: "pipe_est", category: "equipment_estimate", equipmentCategory: "pipes", label: "Irrigation pipe hire (estimated)", amountPaise: 50000, active: true },
       ],
       version: 1,
       needsRefresh: false,
@@ -380,7 +380,7 @@ export async function seedDatabase(): Promise<void> {
       expectedPricePerQuintalPaise: 200000,
       costLines: [
         { id: "seed", category: "seed", label: "Paddy seed", amountPaise: 600000, active: true },
-        { id: "pipe_est", category: "equipment_estimate", label: "Irrigation pipe hire (estimated)", amountPaise: 50000, active: true },
+        { id: "pipe_est", category: "equipment_estimate", equipmentCategory: "pipes", label: "Irrigation pipe hire (estimated)", amountPaise: 50000, active: true },
       ],
       version: 1,
       needsRefresh: false,

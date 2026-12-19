@@ -122,6 +122,8 @@ export const CostLineSchema = z.object({
   label: z.string().trim().min(1).max(120),
   amountPaise: z.number().int().min(0),
   active: z.boolean(),
+  isActual: z.boolean().optional(),
+  equipmentCategory: z.enum(["tractor", "pump", "pipes", "generator"]).optional(),
   linkedBookingId: z.string().optional(),
   replacesLineId: z.string().optional(),
   isFamilyLabourOrLand: z.boolean().optional(),

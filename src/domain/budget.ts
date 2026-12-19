@@ -10,6 +10,7 @@ export interface CostLine {
   linkedBookingId?: string;
   replacesLineId?: string;
   isFamilyLabourOrLand?: boolean;
+  equipmentCategory?: "tractor" | "pump" | "pipes" | "generator";
 }
 
 export interface BudgetScenarioInput {
