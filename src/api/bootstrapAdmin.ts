@@ -69,7 +69,7 @@ async function bootstrapAdmin(): Promise<void> {
     locale: "en-IN",
     isDemo: false,
     createdAt: now,
-  });
+  } as any);
   console.log(`Live admin account created for ${email}.`);
 }
 

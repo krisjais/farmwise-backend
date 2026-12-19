@@ -31,6 +31,14 @@ const LoginSchema = z.object({
   password: z.string().min(1, "Enter your password.").max(128),
 });
 
+function isLiveEnvironment(): boolean {
+  return (process.env.APP_MODE ?? "demo") !== "demo";
+}
+
+function hasElevatedDemoRole(user: Record<string, unknown>): boolean {
+  return Boolean(user.isDemo) && Array.isArray(user.roles) && user.roles.some((role) => role === "admin" || role === "reviewer");
+}
+
 async function issueSession(
   res: Response,
   user: Record<string, unknown> & { _id: unknown },
@@ -159,6 +167,13 @@ authRouter.post("/auth/login", async (req, res, next) => {
       return;
     }
 
+    if (isLiveEnvironment() && hasElevatedDemoRole(user)) {
+      res.status(403).json({
+        error: { code: "DEMO_ROLE_RESTRICTED", requestId: req.requestId, retryable: false, message: "Demo administrator and reviewer accounts are disabled on the live environment." },
+      });
+      return;
+    }
+
     const sessionUser = await issueSession(res, user, "user_login", req.requestId);
     res.json({ user: sessionUser });
   } catch (err) {
@@ -168,7 +183,8 @@ authRouter.post("/auth/login", async (req, res, next) => {
 
 authRouter.post("/auth/demo-login", async (req, res, next) => {
   try {
-    if ((process.env.APP_MODE ?? "demo") !== "demo") {
+    const demoLoginEnabled = (process.env.APP_MODE ?? "demo") === "demo" || process.env.ENABLE_DEMO_LOGINS === "true";
+    if (!demoLoginEnabled) {
       res.status(403).json({
         error: { code: "DEMO_DISABLED", requestId: req.requestId, retryable: false, message: "Demo login is disabled outside demo mode." },
       });
@@ -177,6 +193,12 @@ authRouter.post("/auth/demo-login", async (req, res, next) => {
     const parsed = DemoLoginSchema.safeParse(req.body);
     if (!parsed.success) {
       res.status(422).json({ error: { code: "VALIDATION_ERROR", requestId: req.requestId, retryable: false, message: "Invalid demo account." } });
+      return;
+    }
+    if (isLiveEnvironment() && ["u_admin", "u_reviewer"].includes(parsed.data.userId)) {
+      res.status(403).json({
+        error: { code: "DEMO_ROLE_RESTRICTED", requestId: req.requestId, retryable: false, message: "Demo administrator and reviewer accounts are disabled on the live environment." },
+      });
       return;
     }
     const user = await col("users").findOne({ _id: parsed.data.userId as any, isDemo: true });

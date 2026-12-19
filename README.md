@@ -8,6 +8,12 @@ Signed-in farmers and equipment owners upload a multipart image as field `file` 
 
 Install the backend dependencies with `npm install` after pulling this change.
 
+## Demo accounts on a live domain
+
+For a hackathon deployment that should retain its live database mode while exposing the built-in farmer and equipment-owner demo users, set `ENABLE_DEMO_LOGINS=true` on the backend. Keep `APP_MODE=live`. Build the backend and run `npm run seed:demo-merge` once with the same `MONGODB_URI` used by the API. This command merges only the named demo accounts, farms, sample plans, crop rules, and equipment; it does not clear collections or replace non-demo village records. If a demo ID conflicts with an existing non-demo record, the merge stops with an error. Elevated demo admin and reviewer accounts are omitted and blocked on live mode so public demo sessions cannot moderate real users or listings. Use the separately bootstrapped live administrator for `/admin`.
+
+The live-mode demo sign-ins are Meera, Suresh, and Kiran. They use `FarmWise@123`. These are public demo credentials, not live personal-account credentials. Redeploy/restart the backend after setting `ENABLE_DEMO_LOGINS=true`.
+
 ## Hyperlocal rentals
 
 The website and Expo app use the same backend. MOTI reads the same discovery results and recent bookings for the active farm. When a rental links to a season plan, the backend applies its confirmed expense once.

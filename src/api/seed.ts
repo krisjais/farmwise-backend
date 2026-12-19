@@ -7,6 +7,26 @@ import { PILOT_VILLAGES } from "../providers/index.js";
 
 const mergeDemoData = process.argv.includes("--merge-demo");
 
+function isKnownDemoRecord(collectionName: string, doc: Record<string, any>, existing: Record<string, any>): boolean {
+  if (existing.isDemoData === true) return true;
+  switch (collectionName) {
+    case "users":
+      return existing.isDemo === true && existing._id === doc._id;
+    case "fields":
+      return ["f_meera_1", "f_kiran_1"].includes(String(doc._id)) && existing._id === doc._id && ["u_meera", "u_kiran"].includes(String(existing.ownerId));
+    case "soilEvidence":
+      return String(doc._id).startsWith("se_meera_") && existing._id === doc._id && String(existing.fieldId) === "f_meera_1";
+    case "cropRules":
+      return existing._id === doc._id && String(existing.sourceAttribution).includes("Demo Rule") && existing.ruleKey === doc.ruleKey;
+    case "plans":
+      return ["plan_meera_rice", "plan_kiran_rice"].includes(String(doc._id)) && existing._id === doc._id && ["u_meera", "u_kiran"].includes(String(existing.ownerId));
+    case "assets":
+      return String(doc._id).startsWith("asset_") && existing._id === doc._id && String(existing.ownerId) === "u_suresh";
+    default:
+      return false;
+  }
+}
+
 for (const envPath of [path.resolve(process.cwd(), ".env"), path.resolve(process.cwd(), "backend/.env")]) {
   if (fs.existsSync(envPath) && typeof process.loadEnvFile === "function") {
     process.loadEnvFile(envPath);
@@ -32,16 +52,18 @@ async function writeSeedDocs(
     const filter = options.uniqueByRuleVersion
       ? { ruleKey: doc.ruleKey, version: doc.version }
       : { _id };
-    const existing = await collection.findOne(filter);
+    const existing = collectionName === "users"
+      ? await collection.findOne({ $or: [{ _id }, { email: doc.email }, { contact: doc.contact }] })
+      : await collection.findOne(filter);
     if (existing && collectionName === "villages") {
       continue;
     }
     if (existing && collectionName === "users") {
-      const matchesDemoAccount = existing._id === _id && existing.isDemo === true;
+      const matchesDemoAccount = isKnownDemoRecord(collectionName, doc, existing);
       if (!matchesDemoAccount) {
         throw new Error(`Cannot merge demo account ${String(doc.email)}: a non-demo account already uses its ID or contact.`);
       }
-    } else if (existing && existing.isDemoData !== true) {
+    } else if (existing && !isKnownDemoRecord(collectionName, doc, existing)) {
       throw new Error(`Cannot merge demo ${collectionName} record ${String(_id)}: an existing non-demo record conflicts.`);
     }
     operations.push({
@@ -145,7 +167,10 @@ export async function seedDatabase(): Promise<void> {
       createdAt: new Date(),
     },
   ];
-  await writeSeedDocs("users", users as any[]);
+  const accountsForTarget = mergeDemoData && (process.env.APP_MODE ?? "demo") !== "demo"
+    ? users.filter((user) => !user.roles.includes("admin") && !user.roles.includes("reviewer"))
+    : users;
+  await writeSeedDocs("users", accountsForTarget as any[]);
 
   // 2. Seed LGD Villages
   await writeSeedDocs("villages",
@@ -221,7 +246,7 @@ export async function seedDatabase(): Promise<void> {
   ] as any[]);
 
   // 5. Seed Reviewed Crop Rules (Rice, Onion, Soybean for Kharif & Rabi)
-  const rules: Array<CropRule & { _id: string; status: string }> = [
+  const rules: Array<CropRule & { _id: string; status: string; isDemoData?: boolean }> = [
     {
       _id: "rule_rice_kharif_v1",
       isDemoData: true,
@@ -564,7 +589,7 @@ export async function seedDatabase(): Promise<void> {
   ] as any[]);
 
   console.log(mergeDemoData
-    ? "FarmWise demo data merged without deleting existing records."
+    ? "FarmWise demo data merged without deleting existing records. Elevated demo accounts are omitted in live mode."
     : "FarmWise demo database seeded successfully.");
 }
 

@@ -134,6 +134,22 @@ export function requireRole(...allowed: UserRole[]) {
       });
       return;
     }
+    const elevatedRoleRequested = allowed.includes("admin") || allowed.includes("reviewer");
+    if (
+      elevatedRoleRequested &&
+      req.user.isDemo &&
+      (process.env.APP_MODE ?? "demo") !== "demo"
+    ) {
+      res.status(403).json({
+        error: {
+          code: "DEMO_ROLE_RESTRICTED",
+          requestId: req.requestId,
+          retryable: false,
+          message: "Demo administrator and reviewer access is disabled on the live environment.",
+        },
+      });
+      return;
+    }
     const hasRole = req.user.roles.some((r) => allowed.includes(r));
     if (!hasRole) {
       res.status(403).json({
