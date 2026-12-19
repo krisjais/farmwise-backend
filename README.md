@@ -12,7 +12,7 @@ Install the backend dependencies with `npm install` after pulling this change.
 
 For a hackathon deployment that should retain its live database mode while exposing the built-in farmer and equipment-owner demo users, set `ENABLE_DEMO_LOGINS=true` on the backend. Keep `APP_MODE=live`. Build the backend and run `npm run seed:demo-merge` once with the same `MONGODB_URI` used by the API. This command merges only the named demo accounts, farms, sample plans, crop rules, and equipment; it does not clear collections or replace non-demo village records. If a demo ID conflicts with an existing non-demo record, the merge stops with an error. Elevated demo admin and reviewer accounts are omitted and blocked on live mode so public demo sessions cannot moderate real users or listings. Use the separately bootstrapped live administrator for `/admin`.
 
-The live-mode demo sign-ins are Meera, Suresh, and Kiran. They use `FarmWise@123`. These are public demo credentials, not live personal-account credentials. Redeploy/restart the backend after setting `ENABLE_DEMO_LOGINS=true`.
+The live-mode demo sign-ins are Meera, Suresh, Kiran, and Ramesh Pawar (Bidkin equipment owner). They use `FarmWise@123`. Ramesh's Bidkin listings include a 5 HP pump, an HDPE pipe set, and a 7 HP mini tiller near the Bidkin village centroid. These are public demo credentials/listings, not live personal-account data. Redeploy/restart the backend after setting `ENABLE_DEMO_LOGINS=true`, then run `npm run seed:demo-merge` after building to merge the demo listings without clearing existing records.
 
 ## Hyperlocal rentals
 

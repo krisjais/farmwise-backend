@@ -196,7 +196,7 @@ export async function discoverRentals(options: DiscoveryOptions = {}) {
       transportModes: offers.length ? offers.map((option) => option.transport.mode) : policy?.modes ?? [],
       publicLocation: coordinates ? { type: "Point" as const, coordinates } : null,
       reservedDates: [...(reserved.get(id) ?? [])].sort(),
-      isDemoListing: Boolean(asset.isDemoListing) || ["u_suresh", "u_kiran"].includes(String(asset.ownerId)) || id.startsWith("asset_demo_"),
+      isDemoListing: Boolean(asset.isDemoListing) || ["u_suresh", "u_kiran", "u_bidkin_owner"].includes(String(asset.ownerId)) || id.startsWith("asset_demo_"),
     }];
   });
 

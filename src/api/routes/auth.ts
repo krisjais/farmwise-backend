@@ -15,7 +15,7 @@ import { LocaleSchema, type UserRole } from "../../domain/index.js";
 export const authRouter = Router();
 
 const DemoLoginSchema = z.object({
-  userId: z.enum(["u_meera", "u_suresh", "u_kiran", "u_reviewer", "u_admin"]),
+  userId: z.enum(["u_meera", "u_suresh", "u_kiran", "u_bidkin_owner", "u_reviewer", "u_admin"]),
 });
 
 const RegisterSchema = z.object({
